@@ -25,7 +25,6 @@ module forces
   real(pr), dimension(:,:,:), allocatable :: PSI
   type(c_ptr) :: Plan_f,Plan_b, pQ, pQinv
   complex(c_double_complex), dimension(:,:,:), pointer :: Q, Qinv 
-  complex(c_double_complex), dimension(:,:,:,:,:), pointer :: dQdx
 
   interface
     subroutine forces_pair_sse(rx,ry,rz,box,rcutsq, &
@@ -83,7 +82,7 @@ contains
     Kf=ceiling(box/1.2)  !** grid spacing around 1.2 Ang
     if(mod(Kf,2) == 1)Kf=Kf+1
     
-    allocate(PSI(Kf,Kf,Kf), dQdx(3,4,4,4,local_buf))
+    allocate(PSI(Kf,Kf,Kf))
     !** Compute Kfactor
     do i=1,Kf
       ix = mod(i-1+Kf/2, Kf) - Kf/2
@@ -152,7 +151,7 @@ contains
     real(pr) :: r12(3), r12sq, r12_m
     real(pr) :: q1q2,erfc_kr,fij, atmvirial
 
-    real(pr) :: fac
+    real(pr) :: fac, qfac, Qr
     real(dp) :: ePot_self
 
     associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomId=>config%AtomId, AtomType=>config%AtomType, &
@@ -168,7 +167,6 @@ contains
     ay=0._dp
     az=0._dp
     Q=cmplx(0._dp)
-    dQdx=cmplx(0._dp)
 
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
@@ -204,9 +202,6 @@ contains
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
             Q(ix,iy,iz)=Q(ix,iy,iz)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
-            dQdx(1,i,j,k,atm)=Charge(atype)*(AAX(i,1)*A(j,2)*A(k,3))*Kf*boxinv
-            dQdx(2,i,j,k,atm)=Charge(atype)*(A(i,1)*AAX(j,2)*A(k,3))*Kf*boxinv
-            dQdx(3,i,j,k,atm)=Charge(atype)*(A(i,1)*A(j,2)*AAX(k,3))*Kf*boxinv
           end do
         end do
       end do
@@ -238,13 +233,35 @@ contains
       end do
     end do
 
-    ! Force estimation: local atoms only
+    ! Force estimation: local atoms only; B-splines recomputed to avoid storing dQdx
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
       u(1)=real(Kf,pr)*(rx(atm)*boxinv-real(floor(rx(atm)*boxinv),pr))
       u(2)=real(Kf,pr)*(ry(atm)*boxinv-real(floor(ry(atm)*boxinv),pr))
       u(3)=real(Kf,pr)*(rz(atm)*boxinv-real(floor(rz(atm)*boxinv),pr))
       iu=floor(u)
+
+      z1=u-iu
+      A(1,1:3)=z1**3/6._pr
+      AAX(1,1:3)=-3._pr*z1**2/6._pr
+
+      z2=u-iu+1._pr
+      z22=z2*z2
+      z23=z22*z2
+      A(2,1:3)=(-3._pr*z23+12._pr*(z22-z2)+4._pr)/6._pr
+      AAX(2,1:3)=(9._pr*z22-24._pr*z2+12._pr)/6._pr
+
+      z3=u-iu+2._pr
+      z32=z3*z3
+      z33=z32*z3
+      A(3,1:3)=(3._pr*z33-24._pr*z32+60._pr*z3-44._pr)/6._pr
+      AAX(3,1:3)=(-9._pr*z32+48._pr*z3-60._pr)/6._pr
+
+      z4=4._pr-(u-iu+3._pr)
+      A(4,1:3)=z4**3/6._pr
+      AAX(4,1:3)=3._pr*z4**2/6._pr
+
+      qfac = Charge(atype)*Kf*boxinv
       fvec=0._pr
       do k=1,4
         iz=mod(Kf+iu(3)-k+1,Kf)+1
@@ -252,9 +269,10 @@ contains
           iy=mod(Kf+iu(2)-j+1,Kf)+1
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
-            fvec(1) = fvec(1) + dQdx(1,i,j,k,atm)*Qinv(ix,iy,iz)
-            fvec(2) = fvec(2) + dQdx(2,i,j,k,atm)*Qinv(ix,iy,iz)
-            fvec(3) = fvec(3) + dQdx(3,i,j,k,atm)*Qinv(ix,iy,iz)
+            Qr = real(Qinv(ix,iy,iz),pr)
+            fvec(1)=fvec(1)+qfac*AAX(i,1)*A(j,2)*A(k,3)*Qr
+            fvec(2)=fvec(2)+qfac*A(i,1)*AAX(j,2)*A(k,3)*Qr
+            fvec(3)=fvec(3)+qfac*A(i,1)*A(j,2)*AAX(k,3)*Qr
           end do
         end do
       end do
