@@ -21,7 +21,7 @@ ${PROG}: ${OBJECTS} main.o
 ${LIB}: ${OBJECTS} 
 	${FC} ${OPT_FLAG} ${LIB_FLAG} -shared -o ${LIB} ${OBJECTS}
 
-forces_avx.o: forces_avx.c sse2neon.h
+forces_avx.o: forces_avx.c
 	$(CC) $(C_FLAG) -c -fPIC $<
 
 %.o: %.f90

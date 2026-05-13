@@ -79,6 +79,22 @@ submodule(mtk_class) forces
       integer(c_int), intent(in)    :: ntype
       real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v, r_mdf_v, rcut_v
     end subroutine forces_buck_mdf_avx
+
+    subroutine forces_coul_avx(rx,ry,rz,box,rcutsq, &
+        list,total,max_buf,ax,ay,az,ePot, &
+        AtomType_a,AtomId_a,N, &
+        q1q2_t,massinv_a,ntype, &
+        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_coul_avx_')
+      use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
+      real(c_float),  intent(in)    :: rx(*), ry(*), rz(*), box, rcutsq
+      integer(c_int), intent(in)    :: list(*), total(*), max_buf
+      real(c_double), intent(inout) :: ax(*), ay(*), az(*), ePot
+      integer(c_int), intent(in)    :: AtomType_a(*), AtomId_a(*), N
+      real(c_float),  intent(in)    :: q1q2_t(*)
+      real(c_float),  intent(in)    :: massinv_a(*)
+      integer(c_int), intent(in)    :: ntype
+      real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v
+    end subroutine forces_coul_avx
   end interface
 
   type :: BondedAtomsList
@@ -620,6 +636,7 @@ contains
           PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
           mtk%r_mdf, mtk%rcut)
+!!$        call forces_lj_mdf(mtk)
       end if
 
       !** buck
@@ -630,6 +647,7 @@ contains
           AtomType, AtomId, nlocal, &
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
+!!$        call forces_buck(mtk)
       end if
 
       !** buck mdf
@@ -641,6 +659,16 @@ contains
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
           mtk%r_mdf, mtk%rcut)
+!!$        call forces_buck_mdf(mtk)
+      end if
+
+      !** coul
+      if(any(PairPotential%pair_style == 'coul'))then
+        mb = size(nlist%list_coul, 1)
+        call forces_coul_avx(rx, ry, rz, box, rcutsq, &
+          nlist%list_coul, nlist%Total_coul, mb, ax, ay, az, ePot, &
+          AtomType, AtomId, nlocal, &
+          PairPotential%q1q2, MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
     end associate
   end subroutine compute_forces_pair

@@ -94,6 +94,7 @@ Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
 | `forces_lj_mdf_avx_` | `lj/mdf` | `epsilon`, `sigmasq`, `q1q2` + `r_mdf`, `rcut` |
 | `forces_buck_avx_` | `buck` | `A`, `rho`, `C`, `q1q2` |
 | `forces_buck_mdf_avx_` | `buck/mdf` | `A`, `rho`, `C`, `q1q2` + `r_mdf`, `rcut` |
+| `forces_coul_avx_` | `coul` | `q1q2` only (pure Coulomb, no short-range term) |
 
 All kernels share the same loop structure:
 - **x86 AVX-512**: 16-wide AVX-512 inner loop → SSE 4-wide tail → scalar tail

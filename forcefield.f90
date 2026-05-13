@@ -12,8 +12,8 @@ module forcefield
   !============================================================================================================
   !** non bonded interaction
   integer :: NumberOfAtomTypes
-  ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf
-  integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4
+  ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf, 5=coul
+  integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4, PAIR_COUL=5
 
   type :: pair_potential_object
     character(len=strlen), dimension(:,:), allocatable :: pair_style
@@ -217,6 +217,8 @@ contains
       PairPotential%rho(pair(2),pair(1))=rho
       PairPotential%C(pair(1),pair(2))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
       PairPotential%C(pair(2),pair(1))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+    case ('coul')
+      ! pure Coulomb — q1q2 already computed below; no extra parameters
     end select
     !** integer type code for fast dispatch in nlist_create
     select case(trim(PairPotential%pair_style(pair(1),pair(2))))
@@ -228,6 +230,8 @@ contains
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK
     case ('buck/mdf'); PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_BUCK_MDF
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK_MDF
+    case ('coul');     PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_COUL
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_COUL
     end select
     !** coul
     PairPotential%q1q2(pair(1),pair(2))=K_COULOMB*Charge(pair(1))*Charge(pair(2))

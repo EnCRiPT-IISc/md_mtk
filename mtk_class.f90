@@ -1,192 +1,282 @@
 module mtk_class
-  use, intrinsic :: iso_fortran_env, only: output_unit, error_unit
-  use json_module, only: json_file, json_core, json_value
-  use consts, only: pr, dp, lstrlen, UNIT_ENERGY, AVOGADRO_NUMBER
-  use random, only: SetRandomNumberSeed
-  use utils, only: InputFileError
-  use forcefield, only: ReadForcefield, Bond, Angle, Dihedral, Improper
-  use config_class, only: config_object
-  use neigh_list, only: NeighborListInfo, special_bond
-  use forces, only: Forces_bond, Forces_angle, Forces_dihedral, Forces_improper, Forces_pair, &
-    Forces_spme4, initialize_spme4, SpecialBondList
   use mpi
-  use mpi_domain, only: setup_mpi_domain, distribute_particles, ghost_exchange, build_atom_index_map, &
-    CART_COMM, myrank
+  use consts, only: pr, dp, UNIT_TEMPERATURE,UNIT_ENERGY, AVOGADRO_NUMBER
+  use random, only: RandomNumber
   implicit none
-  private
-
+  public
+  save
+  
+  !============================================================================================================
   type :: mtk_object
-    type(config_object) :: config
-    real(dp), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
+    private
+    !** global variables
+    integer, public :: NumberOfAtoms
+    integer, dimension(:), allocatable :: AtomType
+    integer, dimension(:), allocatable :: AtomId_g
 
-    real(pr) :: box
+    !** local variables (specific to a rank)
+    integer :: nlocal, nghosts
+    integer, dimension(:), allocatable :: AtomId, local_index, ghost_index
+    real(pr), dimension(:), allocatable :: rx, ry, rz  !** Position
+    real(pr), dimension(:), allocatable :: vx, vy, vz  !** Velocity
+    real(dp), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
     real(dp) :: ePot(6), eKin  !** Potential and Kinetic Energy
+
+    !** box dimensions
+    real(pr) :: box, boxinv, boxh
+    real(pr) :: vol, density
+    !** cutoff radius
+    real(pr) :: rcut, rcutsq
+    !** Mie, Davenport, Fernanado (MDF) inner cutoff
+    real(pr) :: r_mdf
+    !** neighbor list skin
+    real(pr) :: neigh_skin
+
     real(pr) :: TimeStep
     integer  :: NSteps
-    real(pr) :: rcut, rcutsq
-    type(NeighborListInfo) :: nlist
   contains
-    procedure :: init
+    procedure :: init=>mtk_init
     procedure :: nve_run
+    procedure :: generate_velocities
+    procedure :: scatter_velocities
+    procedure :: gather_positions
+    procedure :: get_energy
+    procedure :: init_snapshot
+    procedure :: save_snapshot
+    procedure :: restore_snapshot
+    procedure, private :: read_input
+    procedure, private :: read_config
+    procedure, private :: zero_linear_momentum
+    procedure, private :: compute_kinetic_energy
+    procedure, private :: setup_mpi_domain
+    procedure, private :: distribute_particles
+    procedure, private :: ghost_exchange
+    procedure, private :: migrate_particles
+    procedure, private :: ghost_update
+    procedure, private :: build_atom_index_map
+    procedure, private :: compute_forces_pair
+    procedure, private :: compute_forces_spme4
+    procedure, private :: compute_forces_bond
+    procedure, private :: compute_forces_angle
+    procedure, private :: compute_forces_dihedral
+    procedure, private :: compute_forces_improper
   end type mtk_object
 
+  !============================================================================================================
+  type :: mtk_snapshot
+    !** configuration
+    integer :: nlocal
+    integer, dimension(:), allocatable :: AtomId
+    real(pr), dimension(:), allocatable :: rx, ry, rz  !** Position
+    !** accelerations
+    real(pr), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
+    real(dp) :: ePot(6)  !** Potential Energy
+  end type mtk_snapshot
+
+  !============================================================================================================
+  !** Verlet Neighbor List
+  type :: neighbor_list
+    private
+    !** cell list
+    integer :: ncells
+    real(pr) :: cell
+    integer, allocatable :: clist(:,:,:,:), clist_total(:,:,:)
+
+    real(pr) :: neigh_skin, rskin, rskinsq
+    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul
+    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul
+    real(pr), dimension(:), allocatable :: dx,dy,dz
+
+    logical, dimension(:,:), allocatable :: special_bond
+  contains
+    procedure, private :: init=>nlist_init
+    procedure, private :: create=>nlist_create
+    procedure, private :: update=>nlist_update
+  end type neighbor_list
+
+  !============================================================================================================
   interface
+    module subroutine mtk_init(mtk,input_file,MPI_Communicator)
+      class(mtk_object), intent(inout) :: mtk
+      character(len=*), intent(in) :: input_file
+      integer, intent(in) :: MPI_Communicator
+    end subroutine mtk_init
+
+    module subroutine read_input(mtk,input_file,forcefield_file,config_file)
+      class(mtk_object), intent(inout) :: mtk
+      character(len=*), intent(in) :: input_file
+      character(len=:), intent(out), allocatable :: forcefield_file
+      character(len=:), intent(out), allocatable :: config_file
+    end subroutine read_input
+
+    module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g,special_bond)
+      class(mtk_object), intent(inout) :: mtk
+      character(len=*), intent(in) :: config_file
+      real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
+      logical, dimension(:,:), intent(out), allocatable :: special_bond
+    end subroutine read_config
+
     module subroutine nve_run(mtk,n_steps)
       class(mtk_object), intent(inout) :: mtk
       integer, intent(in), optional :: n_steps
     end subroutine nve_run
+
+    module subroutine generate_velocities(mtk,vx,vy,vz)
+      class(mtk_object), intent(inout) :: mtk
+      real(pr), dimension(:), intent(out) :: vx, vy, vz
+    end subroutine generate_velocities
+
+    module subroutine zero_linear_momentum(mtk,vx,vy,vz)
+      class(mtk_object), intent(inout) :: mtk
+      real(pr), dimension(:), intent(inout) :: vx, vy, vz
+    end subroutine zero_linear_momentum
+
+    module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
+      class(mtk_object), intent(inout) :: mtk
+      integer, intent(in) :: MPI_Communicator
+      real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
+    end subroutine scatter_velocities
+
+    module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(inout) :: mtk
+      integer, intent(in) :: MPI_Communicator
+      real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
+    end subroutine gather_positions
+
+    module subroutine compute_kinetic_energy(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_kinetic_energy
+
+    module subroutine init_snapshot(mtk,snapshot)
+      class(mtk_object), intent(in) :: mtk
+      type(mtk_snapshot), intent(out) :: snapshot
+    end subroutine init_snapshot
+
+    module subroutine save_snapshot(mtk,snapshot)
+      class(mtk_object), intent(in) :: mtk
+      type(mtk_snapshot), intent(inout) :: snapshot
+    end subroutine save_snapshot
+
+    module subroutine restore_snapshot(mtk,snapshot)
+      class(mtk_object), intent(inout) :: mtk
+      type(mtk_snapshot), intent(in) :: snapshot
+    end subroutine restore_snapshot
+
+    module subroutine setup_mpi_domain(mtk,MPI_Communicator)
+      class(mtk_object), intent(inout) :: mtk
+      integer, intent(in) :: MPI_Communicator
+    end subroutine setup_mpi_domain
+
+    module subroutine distribute_particles(mtk,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(inout) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    end subroutine distribute_particles
+
+    module subroutine ghost_exchange(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine ghost_exchange
+
+    module subroutine migrate_particles(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine migrate_particles
+
+    module subroutine ghost_update(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine ghost_update
+
+    module subroutine build_atom_index_map(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine build_atom_index_map
+
+    module subroutine build_bonded_list(config_file,special_bond)
+      character(len=*), intent(in) :: config_file
+      logical, dimension(:,:), intent(out) :: special_bond
+    end subroutine build_bonded_list
+
+    module subroutine Initialize_spme4(box,rcut)
+      implicit none
+      real(pr), intent(in) :: box,rcut
+    end subroutine Initialize_spme4
+
+    module subroutine compute_forces_pair(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_pair
+
+    module subroutine compute_forces_spme4(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_spme4
+
+    module subroutine compute_forces_bond(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_bond
+
+    module subroutine compute_forces_angle(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_angle
+
+    module subroutine compute_forces_dihedral(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_dihedral
+
+    module subroutine compute_forces_improper(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_improper
+
   end interface
+
+  interface
+    module subroutine nlist_init(nlist,mtk)
+      class(neighbor_list), intent(inout) :: nlist
+      type(mtk_object), intent(inout) :: mtk
+    end subroutine nlist_init
+
+    module subroutine nlist_create(nlist,mtk)
+      class(neighbor_list), intent(inout) :: nlist
+      type(mtk_object), intent(inout) :: mtk
+    end subroutine nlist_create
+
+    module subroutine nlist_update(nlist,mtk)
+      class(neighbor_list), intent(inout) :: nlist
+      type(mtk_object), intent(inout) :: mtk
+    end subroutine nlist_update
+  end interface
+
+  !============================================================================================================
+  !** Neighbor List
+  type(neighbor_list), private :: nlist
 
   !** Temperature for initialization 
   real(pr) :: Temperature
 
   !** Respa
-  integer :: respa_steps=1
-  integer, dimension(6) :: respa=1
-  real(PR), dimension(6) :: respa_factor=1._PR
+  integer, private :: respa_steps=1
+  integer, dimension(6), private :: respa=1
+  real(PR), dimension(6), private :: respa_factor=1._PR
 
   !** Print Log file
-  integer  :: PrintFrequency
-  logical  :: PrintLog=.true.
+  integer, private  :: PrintFrequency
+  logical, private  :: PrintLog=.true.
 
-  public :: mtk_object
+  !** MPI variables
+  integer, private :: myrank, nprocs, CART_COMM
 
 contains
-
-  subroutine init(mtk,input_file)
+  subroutine get_energy(mtk,pe,ke)
     class(mtk_object), intent(inout) :: mtk
-    character(len=*), intent(in) :: input_file
+    real(dp), intent(out) :: pe(6),ke
 
-    type(json_file) :: json
-    type(json_core) :: jCore
-    type(json_value), pointer :: p0, p1, p2
-    logical :: is_found
-    character(len=lstrlen) :: tag
-    character(len=:), allocatable :: string, forcefield_file, config_file
-    integer :: i, j, k, n_entries, iseed
-    integer, dimension(:), allocatable :: pair,stringlength
-    integer :: atm
-    integer :: sim_unit
-    integer :: max_buf
     integer :: ierr
 
-    call json%initialize(case_sensitive_keys=.false.)
-    call json%load_file(trim(input_file))
-    call json%get_core(jCore)
-    call json%get(p0)
+    pe=0._dp
+    ke=0._dp
+    !** Potential Energy
+    call MPI_Allreduce(mtk%ePot(1:5), pe(1:5),5, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+    pe(6)=mtk%ePot(6)
 
-    tag="Forcefield file"
-    call jCore%get(p0,tag,forcefield_file,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
+    !** Kinetic Energy
+    call mtk%compute_kinetic_energy
+    call MPI_Allreduce(mtk%eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
 
-    tag="Config file"
-    call jCore%get(p0,tag,config_file,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-
-    tag="Cutoff distance"
-    call jCore%get(p0,tag,mtk%rcut,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-    mtk%rcutsq=mtk%rcut**2
-
-    tag="Neighbor list skin"
-    call jCore%get(p0,tag,mtk%nlist%neigh_skin,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-    mtk%nlist%rskin=mtk%rcut+mtk%nlist%neigh_skin
-    mtk%nlist%rskinsq=mtk%nlist%rskin**2
-
-    tag="Number of timesteps"
-    call jCore%get(p0,tag,mtk%NSteps,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-
-    tag="Timestep"
-    call jCore%get(p0,tag,mtk%TimeStep,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-
-    block
-      integer, dimension(:), allocatable :: loop_factor, level
-
-      tag="respa"
-      call jCore%get(p0,tag,p1,is_found)
-      if(is_found)then
-        tag="loop factors"
-        call jCore%get(p1,tag,loop_factor,is_found)
-        if(.not. is_found)call InputFileError(tag,input_file)
-        respa_steps=product(loop_factor)
-
-        tag="levels"
-        call jCore%get(p1,tag,level,is_found)
-        if(.not. is_found)call InputFileError(tag,input_file)
-        do i=1,6
-          do j=1,level(i)-1
-            respa(i)=respa(i)*loop_factor(j)
-          end do
-        end do
-        respa_factor=real(respa,pr)/real(respa_steps,pr)
-      end if
-    end block
-
-    tag="Temperature"
-    call jCore%get(p0,tag,Temperature,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-
-    tag="Print frequency"
-    call jCore%get(p0,tag,PrintFrequency,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-
-    tag="Random number seed"
-    call jCore%get(p0,tag,iseed,is_found)
-    if(.not. is_found)call InputFileError(tag,input_file)
-    call SetRandomNumberSeed(iseed)
-
-    call json%destroy()
-
-    !** Forcefield
-    call ReadForcefield(forcefield_file)
-
-    !** Initialize Configuration
-    call mtk%config%read_config(config_file,mtk%box,special_bond,SpecialBondList)
-    call mtk%config%generate_velocities(Temperature,mtk%eKin)
-
-call setup_mpi_domain(mtk%config%NumberOfAtoms,mtk%box,mtk%nlist%rskin,mtk%nlist%neigh_skin)
-call distribute_particles(mtk%config,mtk%box,mtk%nlist%rskin,max_buf)
-allocate(mtk%ax(max_buf,6), mtk%ay(max_buf,6), mtk%az(max_buf,6))
-    !** Set Ewald parameters (after MPI distribution so local_buf = max_buf is known)
-    call Initialize_spme4(mtk%box,mtk%rcut,max_buf)
-call ghost_exchange(mtk%config,mtk%box,mtk%nlist%rskin)
-call build_atom_index_map(mtk%config)
-
-    associate(config=>mtk%config, ax=>mtk%ax, ay=>mtk%ay, az=>mtk%az, ePot=>mtk%ePot, &
-      box=>mtk%box, nlist=>mtk%nlist, rcut=>mtk%rcut, rcutsq=>mtk%rcutsq)
-
-    !-----------------------------------------------------------------------------------------------------
-    !** Compute initial potential energy and forces
-    !-----------------------------------------------------------------------------------------------------
-    !** Bonded Forces
-    call Forces_bond(config,box,ax(:,1),ay(:,1),az(:,1),ePot(1))
-    call Forces_angle(config,box,ax(:,2),ay(:,2),az(:,2),ePot(2))
-    call Forces_dihedral(config,box,ax(:,3),ay(:,3),az(:,3),ePot(3))
-    call Forces_improper(config,box,ax(:,4),ay(:,4),az(:,4),ePot(4))
-
-    !** Non-bonded Forces: steric + van der Waals + short_range ewald
-    call nlist%init(config,box,rcut)
-    call Forces_pair(config,box,rcutsq,nlist,ax(:,5),ay(:,5),az(:,5),ePot(5))
-
-    !** Non-bonded Forces: long_range ewald using spme
-    call Forces_spme4(config,box,ax(:,6),ay(:,6),az(:,6),ePot(6))
-
-    !-----------------------------------------------------------------------------------------------------
-    !** Print initial energies to screen and log file
-    !-----------------------------------------------------------------------------------------------------
-    call MPI_Allreduce(MPI_IN_PLACE, mtk%ePot(1:5), 5, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
-    if(myrank==0)then
-      open(newunit=sim_unit,file='sim.log',action='write')
-      write(sim_unit,'(i10,8f12.4)')0,mtk%ePot*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr, mtk%eKin*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr, (sum(mtk%ePot)+mtk%eKin)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr
-      write(output_unit,'(i10,8f12.4)')0,mtk%ePot*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr, mtk%eKin*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr, (sum(mtk%ePot)+mtk%eKin)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._pr
-      close(sim_unit)
-    end if
-
-    end associate
-
-  end subroutine init
+  end subroutine get_energy
 
 end module mtk_class

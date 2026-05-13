@@ -1,0 +1,9 @@
+{
+"Atom type"       : [{"Name" : "O", "Mass" : 15.990, "Charge" :  -0.82},
+                     {"Name" : "H", "Mass" :  1.008, "Charge" :   0.41}],
+"Pair potential"  : [{"Pair": ["O", "O"], "pair_style": "lj",   "sigma": 3.165492, "epsilon": 0.1554253},
+                     {"Pair": ["O", "H"], "pair_style": "coul"},
+                     {"Pair": ["H", "H"], "pair_style": "coul"}],
+"Bond potential"  : [{"bond_style"  : "harmonic", "k" : 529.581, "r0" : 1.012}],
+"Angle potential" : [{"angle_style" : "harmonic", "k" :  37.95, "theta0" : 113.24}]
+}
