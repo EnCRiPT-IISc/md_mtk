@@ -16,11 +16,11 @@ submodule(mtk_class) forces
   complex(c_double_complex), dimension(:,:,:), pointer :: Q, Qinv 
 
   interface
-    subroutine forces_lj_sse(rx,ry,rz,box,rcutsq, &
+    subroutine forces_lj_avx(rx,ry,rz,box,rcutsq, &
         list,total,max_buf,ax,ay,az,ePot, &
         AtomType_a,AtomId_a,N, &
         eps_t,sigmasq_t,q1q2_t,massinv_a,ntype, &
-        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_lj_sse_')
+        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_lj_avx_')
       use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
       real(c_float),  intent(in)  :: rx(*), ry(*), rz(*), box, rcutsq
       integer(c_int), intent(in)  :: list(*), total(*), max_buf
@@ -30,7 +30,7 @@ submodule(mtk_class) forces
       real(c_float),  intent(in)  :: massinv_a(*)
       integer(c_int), intent(in)  :: ntype
       real(c_float),  intent(in)  :: alpha_v, alpha_by_sqrt_pi_v
-    end subroutine forces_lj_sse
+    end subroutine forces_lj_avx
 
     subroutine forces_lj_mdf_avx(rx,ry,rz,box,rcutsq, &
         list,total,max_buf,ax,ay,az,ePot, &
@@ -605,7 +605,7 @@ contains
       !** lj
       if(any(PairPotential%pair_style == 'lj'))then
         mb = size(nlist%list_lj, 1)
-        call forces_lj_sse(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, ax, ay, az, ePot, &
+        call forces_lj_avx(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, ax, ay, az, ePot, &
           AtomType, AtomId, nlocal, PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, MassInv, &
           NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
 !!$        call forces_lj(mtk)

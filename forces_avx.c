@@ -96,7 +96,7 @@ static inline __m512 fast_erfc_ps_512(__m512 x, __m512 exp_neg_x2)
 #endif /* __AVX512F__ */
 
 /* ============================================================
- * Main kernel — called from Fortran as forces_lj_sse_
+ * Main kernel — called from Fortran as forces_lj_avx_
  *
  * N = nlocal: outer loop over local atoms only.
  * Neighbor list entries may index ghost atoms (slot >= N, 0-based).
@@ -112,7 +112,7 @@ static inline __m512 fast_erfc_ps_512(__m512 x, __m512 exp_neg_x2)
  *   AtomType(N_global)      : indexed by global atom ID (1-based)
  *   AtomId(nlocal+nghosts)  : local/ghost slot → global atom ID (1-based)
  * ============================================================ */
-void forces_lj_sse_(
+void forces_lj_avx_(
     const float * __restrict__ rx, const float * __restrict__ ry, const float * __restrict__ rz,
     const float *box_p, const float *rcutsq_p,
     const int   *list,
@@ -452,7 +452,7 @@ void forces_lj_sse_(
 /* ================================================================
  * forces_lj_mdf_avx_: LJ + Ewald + MDF taper
  *
- * Same pair tables as forces_lj_sse_ (epsilon, sigmasq, q1q2).
+ * Same pair tables as forces_lj_avx_ (epsilon, sigmasq, q1q2).
  * Extra scalars: r_mdf_p (inner taper onset), rcut_p (outer cutoff).
  * MDF taper:
  *   x = (r - r_mdf) / (rcut - r_mdf), clamped to [0,1]

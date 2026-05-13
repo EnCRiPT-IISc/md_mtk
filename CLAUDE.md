@@ -55,7 +55,7 @@ Both defined in `consts.f90`.
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
 | `integrate.f90` | Submodule: RESPA velocity-Verlet NVE integrator (`nve_run`) |
 | `forces.f90` | Submodule: SPME4, pair dispatch, bond, angle, dihedral, improper |
-| `forces_sse.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, SSE/NEON fallback via `sse2neon.h`) |
+| `forces_avx.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, SSE/NEON fallback via `sse2neon.h`) |
 | `mpi_domain.f90` | Submodule: 3D Cartesian domain decomp; ghost exchange and migration |
 | `neigh_list.f90` | Submodule: cell-list neighbor builder with skin criterion |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
@@ -85,12 +85,12 @@ Both defined in `consts.f90`.
 - B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`) — this saved ~26 MB/step of memory traffic and dropped `Forces_spme4` from 25.5% to 5.1% of total runtime.
 - Self-energy and intramolecular corrections accumulated into `ePot_self`, then `MPI_Allreduce`'d once.
 
-### Pair kernels (`forces_sse.c`)
+### Pair kernels (`forces_avx.c`)
 Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
 
 | Function | Style | Tables |
 |----------|-------|--------|
-| `forces_lj_sse_` | `lj` | `epsilon`, `sigmasq`, `q1q2` |
+| `forces_lj_avx_` | `lj` | `epsilon`, `sigmasq`, `q1q2` |
 | `forces_lj_mdf_avx_` | `lj/mdf` | `epsilon`, `sigmasq`, `q1q2` + `r_mdf`, `rcut` |
 | `forces_buck_avx_` | `buck` | `A`, `rho`, `C`, `q1q2` |
 | `forces_buck_mdf_avx_` | `buck/mdf` | `A`, `rho`, `C`, `q1q2` + `r_mdf`, `rcut` |
