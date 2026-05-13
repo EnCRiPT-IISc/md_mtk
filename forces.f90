@@ -1,37 +1,26 @@
-module forces
-  use, intrinsic :: iso_fortran_env, only: error_unit
-  use, intrinsic :: iso_c_binding, only: c_ptr, c_double_complex, c_size_t, c_f_pointer, &
-    c_float, c_double, c_int
-  use consts, only: pr, dp, MOLAR_GAS_CONSTANT, K_COULOMB, TWOPI, PI
-  use utils, only: CROSS_PRODUCT, ErrorFunctionComplement
-  use forcefield, only: MassInv, Charge, PairPotential, Bond, Angle, Dihedral, Improper
-  use config_class, only: config_object
-  use neigh_list, only: NeighborListInfo, special_bond
-  use fftw3_mod, only: fftw_plan_dft_3d, FFTW_FORWARD, FFTW_BACKWARD, FFTW_ESTIMATE, fftw_alloc_complex, &
-    fftw_execute_dft
+submodule(mtk_class) forces
+  use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int, c_double_complex, c_size_t, c_ptr, c_f_pointer
   use mpi
-  use mpi_domain, only: CART_COMM, myrank
+  use json_module, only: json_file, json_core, json_value
+  use consts, only: lstrlen, PI, TWOPI, K_COULOMB
+  use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
+  use utils, only: CROSS_PRODUCT
+  use fftw3_mod, only: fftw_plan_dft_3d, FFTW_FORWARD, FFTW_BACKWARD, FFTW_ESTIMATE, fftw_alloc_complex, fftw_execute_dft
   implicit none
-  public
-  save
 
   !** Ewald params
   real(pr) :: alpha, alpha_by_sqrt_pi, two_alpha_by_sqrt_pi
   integer :: Kf
-  !** FF tables precomputed for C pair kernel (filled by initialize_spme4)
-  integer :: n_ff_types = 0
-  real(pr), allocatable :: eps_table(:,:), sigmasq_table(:,:), q1q2_table(:,:)
-  real(pr), allocatable :: massinv_arr(:)
   real(pr), dimension(:,:,:), allocatable :: PSI
   type(c_ptr) :: Plan_f,Plan_b, pQ, pQinv
   complex(c_double_complex), dimension(:,:,:), pointer :: Q, Qinv 
 
   interface
-    subroutine forces_pair_sse(rx,ry,rz,box,rcutsq, &
+    subroutine forces_lj_sse(rx,ry,rz,box,rcutsq, &
         list,total,max_buf,ax,ay,az,ePot, &
         AtomType_a,AtomId_a,N, &
         eps_t,sigmasq_t,q1q2_t,massinv_a,ntype, &
-        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_pair_sse_')
+        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_lj_sse_')
       use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
       real(c_float),  intent(in)  :: rx(*), ry(*), rz(*), box, rcutsq
       integer(c_int), intent(in)  :: list(*), total(*), max_buf
@@ -41,33 +30,235 @@ module forces
       real(c_float),  intent(in)  :: massinv_a(*)
       integer(c_int), intent(in)  :: ntype
       real(c_float),  intent(in)  :: alpha_v, alpha_by_sqrt_pi_v
-    end subroutine
+    end subroutine forces_lj_sse
+
+    subroutine forces_lj_mdf_avx(rx,ry,rz,box,rcutsq, &
+        list,total,max_buf,ax,ay,az,ePot, &
+        AtomType_a,AtomId_a,N, &
+        eps_t,sigmasq_t,q1q2_t,massinv_a,ntype, &
+        alpha_v,alpha_by_sqrt_pi_v,r_mdf_v,rcut_v) bind(c, name='forces_lj_mdf_avx_')
+      use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
+      real(c_float),  intent(in)    :: rx(*), ry(*), rz(*), box, rcutsq
+      integer(c_int), intent(in)    :: list(*), total(*), max_buf
+      real(c_double), intent(inout) :: ax(*), ay(*), az(*), ePot
+      integer(c_int), intent(in)    :: AtomType_a(*), AtomId_a(*), N
+      real(c_float),  intent(in)    :: eps_t(*), sigmasq_t(*), q1q2_t(*)
+      real(c_float),  intent(in)    :: massinv_a(*)
+      integer(c_int), intent(in)    :: ntype
+      real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v, r_mdf_v, rcut_v
+    end subroutine forces_lj_mdf_avx
+
+    subroutine forces_buck_avx(rx,ry,rz,box,rcutsq, &
+        list,total,max_buf,ax,ay,az,ePot, &
+        AtomType_a,AtomId_a,N, &
+        A_t,rho_t,C_t,q1q2_t,massinv_a,ntype, &
+        alpha_v,alpha_by_sqrt_pi_v) bind(c, name='forces_buck_avx_')
+      use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
+      real(c_float),  intent(in)    :: rx(*), ry(*), rz(*), box, rcutsq
+      integer(c_int), intent(in)    :: list(*), total(*), max_buf
+      real(c_double), intent(inout) :: ax(*), ay(*), az(*), ePot
+      integer(c_int), intent(in)    :: AtomType_a(*), AtomId_a(*), N
+      real(c_float),  intent(in)    :: A_t(*), rho_t(*), C_t(*), q1q2_t(*)
+      real(c_float),  intent(in)    :: massinv_a(*)
+      integer(c_int), intent(in)    :: ntype
+      real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v
+    end subroutine forces_buck_avx
+
+    subroutine forces_buck_mdf_avx(rx,ry,rz,box,rcutsq, &
+        list,total,max_buf,ax,ay,az,ePot, &
+        AtomType_a,AtomId_a,N, &
+        A_t,rho_t,C_t,q1q2_t,massinv_a,ntype, &
+        alpha_v,alpha_by_sqrt_pi_v,r_mdf_v,rcut_v) bind(c, name='forces_buck_mdf_avx_')
+      use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
+      real(c_float),  intent(in)    :: rx(*), ry(*), rz(*), box, rcutsq
+      integer(c_int), intent(in)    :: list(*), total(*), max_buf
+      real(c_double), intent(inout) :: ax(*), ay(*), az(*), ePot
+      integer(c_int), intent(in)    :: AtomType_a(*), AtomId_a(*), N
+      real(c_float),  intent(in)    :: A_t(*), rho_t(*), C_t(*), q1q2_t(*)
+      real(c_float),  intent(in)    :: massinv_a(*)
+      integer(c_int), intent(in)    :: ntype
+      real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v, r_mdf_v, rcut_v
+    end subroutine forces_buck_mdf_avx
   end interface
 
+  type :: BondedAtomsList
+    integer :: Total=0
+    integer, dimension(:,:), allocatable :: AtomNumber
+  end type BondedAtomsList
+
+  type(BondedAtomsList), dimension(:), allocatable :: Bond, Angle, Dihedral, Improper
   integer, dimension(:,:), allocatable :: SpecialBondList
 
 contains
-  !=============================================================================================
-  subroutine Forces_pair(config,box,rcutsq,nlist,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box, rcutsq
-    type(NeighborListInfo), intent(in) :: nlist
-    real(dp), dimension(:), contiguous, intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
-    integer :: mb
-    mb = size(nlist%list, 1)
-    call forces_pair_sse(config%rx, config%ry, config%rz, box, rcutsq, &
-        nlist%list, nlist%Total, mb, ax, ay, az, ePot, &
-        config%AtomType, config%AtomId, config%nlocal, &
-        eps_table, sigmasq_table, q1q2_table, massinv_arr, n_ff_types, &
-        alpha, alpha_by_sqrt_pi)
-  end subroutine Forces_pair
+  !=============================================================================================================
+  module subroutine build_bonded_list(config_file,special_bond)
+    character(len=*), intent(in) :: config_file
+    logical, dimension(:,:), intent(out) :: special_bond
+
+    type(json_file) :: json
+    type(json_core) :: jCore
+    type(json_value), pointer :: p0
+    logical :: is_found
+    character(len=lstrlen) :: tag
+    integer :: i, j, k
+    integer :: atm1, atm2
+
+    integer :: n_entries, ntypes, n_atoms
+    integer, dimension(:), allocatable :: i_vec 
+    integer, dimension(:,:), allocatable :: i_mat
+
+    call json%initialize(case_sensitive_keys=.false.)
+    call json%load_file(trim(config_file))
+    call json%get_core(jCore)
+    call json%get(p0)
+
+    tag="Bonds"
+    if(allocated(BondPotential))then
+      ntypes=size(BondPotential)
+      allocate(Bond(ntypes))
+      Bond%Total=0
+      call jCore%get(p0,tag,i_vec,is_found)
+      if(is_found)then
+        n_entries=size(i_vec)/3
+        i_mat=reshape(i_vec,(/3,n_entries/))
+        do k=1,size(BondPotential)
+          Bond(k)%Total=count(i_mat(1,:)==k)
+          allocate(Bond(k)%AtomNumber(2,Bond(k)%Total))
+          j=0
+          do i=1,n_entries
+            if(i_mat(1,i)==k)then
+              j=j+1
+              Bond(k)%AtomNumber(:,j)=i_mat(2:3,i)
+            end if
+          end do
+        end do
+      end if
+    end if
+
+    tag="Angles"
+    if(allocated(AnglePotential))then
+      ntypes=size(AnglePotential)
+      allocate(Angle(ntypes))
+      Angle%Total=0
+      call jCore%get(p0,tag,i_vec,is_found)
+      if(is_found)then
+        n_entries=size(i_vec)/4
+        i_mat=reshape(i_vec,(/4,n_entries/))
+        do k=1,ntypes
+          Angle(k)%Total=count(i_mat(1,:)==k)
+          allocate(Angle(k)%AtomNumber(3,Angle(k)%Total))
+          j=0
+          do i=1,n_entries
+            if(i_mat(1,i)==k)then
+              j=j+1
+              Angle(k)%AtomNumber(:,j)=i_mat(2:4,i)
+            end if
+          end do
+        end do
+      end if
+    end if
+
+    tag="Dihedrals"
+    if(allocated(DihedralPotential))then
+      ntypes=size(DihedralPotential)
+      allocate(Dihedral(ntypes))
+      Dihedral%Total=0
+      call jCore%get(p0,tag,i_vec,is_found)
+      if(is_found)then
+        n_entries=size(i_vec)/5
+        i_mat=reshape(i_vec,(/5,n_entries/))
+        do k=1,ntypes
+          Dihedral(k)%Total=count(i_mat(1,:)==k)
+          allocate(Dihedral(k)%AtomNumber(4,Dihedral(k)%Total))
+          j=0
+          do i=1,n_entries
+            if(i_mat(1,i)==k)then
+              j=j+1
+              Dihedral(k)%AtomNumber(:,j)=i_mat(2:5,i)
+            end if
+          end do
+        end do
+      end if
+    end if
+
+    tag="Impropers"
+    if(allocated(ImproperPotential))then
+      ntypes=size(ImproperPotential)
+      allocate(Improper(ntypes))
+      Improper%Total=0
+      call jCore%get(p0,tag,i_vec,is_found)
+      if(is_found)then
+        n_entries=size(i_vec)/5
+        i_mat=reshape(i_vec,(/5,n_entries/))
+        do k=1,ntypes
+          Improper(k)%Total=count(i_mat(1,:)==k)
+          allocate(Improper(k)%AtomNumber(4,Improper(k)%Total))
+          j=0
+          do i=1,n_entries
+            if(i_mat(1,i)==k)then
+              j=j+1
+              Improper(k)%AtomNumber(:,j)=i_mat(2:5,i)
+            end if
+          end do
+        end do
+      end if
+    end if
+
+    call json%destroy()
+
+    special_bond=.false.
+    if(allocated(Bond))then
+      do k=1,size(Bond)
+        do j=1,Bond(k)%Total
+          atm1=Bond(k)%AtomNumber(1,j)
+          atm2=Bond(k)%AtomNumber(2,j)
+          special_bond(atm1,atm2)=.true.
+          special_bond(atm2,atm1)=.true.
+        end do
+      end do
+    end if
+
+    if(allocated(Angle))then
+      do k=1,size(Angle)
+        do j=1,Angle(k)%Total
+          atm1=Angle(k)%AtomNumber(1,j)
+          atm2=Angle(k)%AtomNumber(3,j)
+          special_bond(atm1,atm2)=.true.
+          special_bond(atm2,atm1)=.true.
+        end do
+      end do
+    end if
+
+    if(allocated(Dihedral))then
+      do k=1,size(Dihedral)
+        do j=1,Dihedral(k)%Total
+          atm1=Dihedral(k)%AtomNumber(1,j)
+          atm2=Dihedral(k)%AtomNumber(4,j)
+          special_bond(atm1,atm2)=.true.
+          special_bond(atm2,atm1)=.true.
+        end do
+      end do
+    end if
+
+    n_entries=count(special_bond)/2
+    n_atoms=size(special_bond,1)
+    allocate(SpecialBondList(2,n_entries))
+    k=0
+    do i=1,n_atoms
+      do j=i+1,n_atoms
+        if(special_bond(i,j))then
+          k=k+1
+          SpecialBondList(:,k)=(/i, j/)
+        end if
+      end do
+    end do
+
+  end subroutine build_bonded_list
 
   !=============================================================================================================================
-  subroutine Initialize_spme4(box,rcut,local_buf)
+  module subroutine Initialize_spme4(box,rcut)
     implicit none
     real(pr), intent(in) :: box,rcut
-    integer, intent(in) :: local_buf
 
     real(pr), parameter :: precision=-log(1.0e-5_pr)
     integer :: i, j, k, ix, iy, iz, m
@@ -79,10 +270,13 @@ contains
     alpha_by_sqrt_pi=alpha/sqrt(PI)
     two_alpha_by_sqrt_pi=2._pr*alpha/sqrt(PI)
 
-    Kf=ceiling(box/1.2)  !** grid spacing around 1.2 Ang
+    Kf=ceiling(box/1.0)  !** grid spacing around 1.0 Ang
     if(mod(Kf,2) == 1)Kf=Kf+1
     
     allocate(PSI(Kf,Kf,Kf))
+    PSI = 0._pr   ! ESSENTIAL: m=0 (DC) mode is skipped in loop below;
+                  ! without this, PSI(1,1,1) is uninitialized garbage
+                  ! which corrupts the entire backward FFT stochastically
     !** Compute Kfactor
     do i=1,Kf
       ix = mod(i-1+Kf/2, Kf) - Kf/2
@@ -113,28 +307,347 @@ contains
     Plan_f=fftw_plan_dft_3d(Kf, Kf, Kf ,Q,Qinv,FFTW_FORWARD, FFTW_ESTIMATE)
     Plan_b=fftw_plan_dft_3d(Kf, Kf, Kf,Qinv,Qinv,FFTW_BACKWARD, FFTW_ESTIMATE)
 
-    !** Precompute FF lookup tables for C pair kernel
-    n_ff_types = size(PairPotential, 1)
-    allocate(eps_table(n_ff_types,n_ff_types), &
-             sigmasq_table(n_ff_types,n_ff_types), &
-             q1q2_table(n_ff_types,n_ff_types), &
-             massinv_arr(n_ff_types))
-    do tj = 1, n_ff_types
-      massinv_arr(tj) = MassInv(tj)
-      do ti = 1, n_ff_types
-        eps_table(ti,tj)     = PairPotential(ti,tj)%arg(2)
-        sigmasq_table(ti,tj) = PairPotential(ti,tj)%arg(3)
-        q1q2_table(ti,tj)    = PairPotential(ti,tj)%arg(4)
-      end do
-    end do
   end subroutine Initialize_spme4
 
+  !=============================================================================================
+  subroutine forces_lj(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: sigma, epsilon, sigmasq
+    real(pr) :: erfc_kr, atmvirial, q1q2
+    real(pr) :: rxij, ryij, rzij, rijsq, rij
+    real(pr) :: sr2, sr6, sr12
+    real(pr) :: uij, fij, massinv1
+
+    integer :: type1, type2
+    integer :: atm1, atm2
+    integer :: k
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
+      rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm1=1,mtk%nlocal
+        type1=mtk%AtomType(mtk%AtomId(atm1))
+        massinv1=MassInv(type1)
+
+        do k=1,nlist%Total_lj(atm1)
+          atm2=nlist%list_lj(k,atm1)
+          rxij=rx(atm1)-rx(atm2)
+          ryij=ry(atm1)-ry(atm2)
+          rzij=rz(atm1)-rz(atm2)
+          rijsq=rxij**2+ryij**2+rzij**2
+          if(rijsq >= mtk%rcutsq) cycle
+          type2=AtomType(AtomId(atm2))
+          epsilon=PairPotential%epsilon(type1,type2)
+          sigmasq=PairPotential%sigmasq(type1,type2)
+          q1q2=PairPotential%q1q2(type1,type2)
+          rij=sqrt(rijsq)
+          !** buck
+          sr2=sigmasq/rijsq
+          sr6=sr2**3
+          sr12=sr6**2
+          !** coul
+          erfc_kr=erfc(alpha*rij)/rij
+          atmvirial=erfc_kr+2._pr*alpha_by_sqrt_pi*exp(-(alpha*rij)**2)
+
+          uij=4._pr*epsilon*(sr12-sr6)+q1q2*erfc_kr
+          fij=(24._pr*epsilon*(sr12+sr12-sr6)+q1q2*atmvirial)/rijsq
+          ePot=ePot+uij/2._pr
+          ax(atm1)=ax(atm1)+fij*rxij*massinv1
+          ay(atm1)=ay(atm1)+fij*ryij*massinv1
+          az(atm1)=az(atm1)+fij*rzij*massinv1
+          if(atm2 <= mtk%nlocal)then
+            ax(atm2)=ax(atm2)-fij*rxij*MassInv(type2)
+            ay(atm2)=ay(atm2)-fij*ryij*MassInv(type2)
+            az(atm2)=az(atm2)-fij*rzij*MassInv(type2)
+            ePot=ePot+uij/2._pr
+          end if
+        end do
+      end do
+    end associate
+
+  end subroutine forces_lj
+
+  !=============================================================================================
+  subroutine forces_lj_mdf(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: sigma, epsilon, sigmasq
+    real(pr) :: erfc_kr, atmvirial, q1q2
+    real(pr) :: rxij, ryij, rzij, rijsq, rij
+    real(pr) :: sr2, sr6, sr12
+    real(pr) :: x, fx, dfdx, delta_r
+    real(pr) :: u_lj, f_lj
+    real(pr) :: uij, fij, massinv1
+
+    integer :: type1, type2
+    integer :: atm1, atm2
+    integer :: k
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, rcut=>mtk%rcut, r_mdf=>mtk%r_mdf, &
+      rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm1=1,nlocal
+        type1=AtomType(AtomId(atm1))
+        massinv1=MassInv(type1)
+
+        do k=1,nlist%Total_lj_mdf(atm1)
+          atm2=nlist%list_lj_mdf(k,atm1)
+          rxij=rx(atm1)-rx(atm2)
+          ryij=ry(atm1)-ry(atm2)
+          rzij=rz(atm1)-rz(atm2)
+          rijsq=rxij**2+ryij**2+rzij**2
+          if(rijsq >= mtk%rcutsq) cycle
+          type2=AtomType(AtomId(atm2))
+          epsilon=PairPotential%epsilon(type1,type2)
+          sigmasq=PairPotential%sigmasq(type1,type2)
+          q1q2=PairPotential%q1q2(type1,type2)
+          rij=sqrt(rijsq)
+          !** buck
+          sr2=sigmasq/rijsq
+          sr6=sr2**3
+          sr12=sr6**2
+          !** coul
+          erfc_kr=erfc(alpha*rij)/rij
+          atmvirial=erfc_kr+2._pr*alpha_by_sqrt_pi*exp(-(alpha*rij)**2)
+
+          !** mdf
+          delta_r=rcut-r_mdf
+          x=(rij-r_mdf)/delta_r
+          if(rij > r_mdf)then
+            fx=((1._pr-x)**3)*(1._pr+3._pr*x+6._pr*x**2)
+            dfdx=30._pr*(x*(1._pr-x))**2
+          else
+            fx=1._pr
+            dfdx=0._pr
+          end if
+
+          u_lj=4._pr*epsilon*(sr12-sr6)
+          f_lj=24._pr*epsilon*(sr12+sr12-sr6)*fx+(rij*u_lj/delta_r)*dfdx
+
+          uij=u_lj*fx+q1q2*erfc_kr
+          fij=(f_lj+q1q2*atmvirial)/rijsq
+ 
+          ePot=ePot+uij/2._pr
+          ax(atm1)=ax(atm1)+fij*rxij*massinv1
+          ay(atm1)=ay(atm1)+fij*ryij*massinv1
+          az(atm1)=az(atm1)+fij*rzij*massinv1
+          if(atm2 <= mtk%nlocal)then
+            ax(atm2)=ax(atm2)-fij*rxij*MassInv(type2)
+            ay(atm2)=ay(atm2)-fij*ryij*MassInv(type2)
+            az(atm2)=az(atm2)-fij*rzij*MassInv(type2)
+            ePot=ePot+uij/2._pr
+          end if
+        end do
+      end do
+    end associate
+
+  end subroutine forces_lj_mdf
+
+  !=============================================================================================
+  subroutine forces_buck(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: A, rho, C
+    real(pr) :: erfc_kr, atmvirial, q1q2
+    real(pr) :: rxij, ryij, rzij, rijsq, rij
+    real(pr) :: sr2, sr6, sr12
+    real(pr) :: u_rep, u_att, u_buck, f_buck
+    real(pr) :: uij, fij, massinv1
+
+    integer :: type1, type2
+    integer :: atm1, atm2
+    integer :: k
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
+      rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm1=1,nlocal
+        type1=AtomType(AtomId(atm1))
+        massinv1=MassInv(type1)
+
+        do k=1,nlist%Total_buck(atm1)
+          atm2=nlist%list_buck(k,atm1)
+          rxij=rx(atm1)-rx(atm2)
+          ryij=ry(atm1)-ry(atm2)
+          rzij=rz(atm1)-rz(atm2)
+          rijsq=rxij**2+ryij**2+rzij**2
+          if(rijsq >= rcutsq) cycle
+          type2=AtomType(AtomId(atm2))
+          A=PairPotential%A(type1,type2)
+          rho=PairPotential%rho(type1,type2)
+          C=PairPotential%C(type1,type2)
+          q1q2=PairPotential%q1q2(type1,type2)
+          rij=sqrt(rijsq)
+          !** buck
+          sr2=1._pr/rijsq
+          sr6=sr2**3
+          !** coul
+          erfc_kr=erfc(alpha*rij)/rij
+          atmvirial=erfc_kr+2._pr*alpha_by_sqrt_pi*exp(-(alpha*rij)**2)
+
+          u_rep=A*exp(-rij/rho)
+          u_att=C*sr6
+          u_buck=(u_rep-u_att)
+          f_buck=(u_rep*(rij/rho)-6._pr*u_att)
+
+          uij=u_buck+q1q2*erfc_kr
+          fij=(f_buck+q1q2*atmvirial)/rijsq
+ 
+          ePot=ePot+uij/2._pr
+          ax(atm1)=ax(atm1)+fij*rxij*massinv1
+          ay(atm1)=ay(atm1)+fij*ryij*massinv1
+          az(atm1)=az(atm1)+fij*rzij*massinv1
+          if(atm2 <= mtk%nlocal)then
+            ax(atm2)=ax(atm2)-fij*rxij*MassInv(type2)
+            ay(atm2)=ay(atm2)-fij*ryij*MassInv(type2)
+            az(atm2)=az(atm2)-fij*rzij*MassInv(type2)
+            ePot=ePot+uij/2._pr
+          end if
+        end do
+      end do
+    end associate
+
+  end subroutine forces_buck
+
+  !=============================================================================================
+  subroutine forces_buck_mdf(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: A, rho, C
+    real(pr) :: erfc_kr, atmvirial, q1q2
+    real(pr) :: rxij, ryij, rzij, rijsq, rij
+    real(pr) :: sr2, sr6, sr12
+    real(pr) :: delta_r, x, fx, dfdx
+    real(pr) :: u_rep, u_att, u_buck, f_buck
+    real(pr) :: uij, fij, massinv1
+
+    integer :: type1, type2
+    integer :: atm1, atm2
+    integer :: k
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, rcut=>mtk%rcut, r_mdf=>mtk%r_mdf, &
+      rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm1=1,nlocal
+        type1=AtomType(AtomId(atm1))
+        massinv1=MassInv(type1)
+
+        do k=1,nlist%Total_buck_mdf(atm1)
+          atm2=nlist%list_buck_mdf(k,atm1)
+          rxij=rx(atm1)-rx(atm2)
+          ryij=ry(atm1)-ry(atm2)
+          rzij=rz(atm1)-rz(atm2)
+          rijsq=rxij**2+ryij**2+rzij**2
+          if(rijsq >= rcutsq) cycle
+          type2=AtomType(AtomId(atm2))
+          A=Pairpotential%A(type1,type2)
+          rho=PairPotential%rho(type1,type2)
+          C=PairPotential%C(type1,type2)
+          q1q2=PairPotential%q1q2(type1,type2)
+          rij=sqrt(rijsq)
+          !** buck
+          sr2=1._pr/rijsq
+          sr6=sr2**3
+          !** coul
+          erfc_kr=erfc(alpha*rij)/rij
+          atmvirial=erfc_kr+2._pr*alpha_by_sqrt_pi*exp(-(alpha*rij)**2)
+
+          !** mdf
+          delta_r=rcut-r_mdf
+          x=(rij-r_mdf)/delta_r
+          if(rij > r_mdf)then
+            fx=((1._pr-x)**3)*(1._pr+3._pr*x+6._pr*x**2)
+            dfdx=30._pr*(x*(1._pr-x))**2
+          else
+            fx=1._pr
+            dfdx=0._pr
+          end if
+
+          u_rep=A*exp(-rij/rho)
+          u_att=C*sr6
+          u_buck=(u_rep-u_att)
+          f_buck=(u_rep*(rij/rho)-6._pr*u_att)*fx+(rij*u_buck/delta_r)*dfdx
+
+          uij=u_buck*fx+q1q2*erfc_kr
+          fij=(f_buck+q1q2*atmvirial)/rijsq
+ 
+          ePot=ePot+uij/2._pr
+          ax(atm1)=ax(atm1)+fij*rxij*massinv1
+          ay(atm1)=ay(atm1)+fij*ryij*massinv1
+          az(atm1)=az(atm1)+fij*rzij*massinv1
+          if(atm2 <= mtk%nlocal)then
+            ax(atm2)=ax(atm2)-fij*rxij*MassInv(type2)
+            ay(atm2)=ay(atm2)-fij*ryij*MassInv(type2)
+            az(atm2)=az(atm2)-fij*rzij*MassInv(type2)
+            ePot=ePot+uij/2._pr
+          end if
+        end do
+      end do
+    end associate
+
+  end subroutine forces_buck_mdf
+
+  !=============================================================================================
+  module subroutine compute_forces_pair(mtk)
+    class(mtk_object), intent(inout) :: mtk
+
+    integer :: mb
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, box=>mtk%box, &
+      rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      ax=0._dp
+      ay=0._dp
+      az=0._dp
+      ePot=0._dp
+
+      !** lj
+      if(any(PairPotential%pair_style == 'lj'))then
+        mb = size(nlist%list_lj, 1)
+        call forces_lj_sse(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, ax, ay, az, ePot, &
+          AtomType, AtomId, nlocal, PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, MassInv, &
+          NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
+!!$        call forces_lj(mtk)
+      end if
+
+      !** lj mdf
+      if(any(PairPotential%pair_style == 'lj/mdf'))then
+        mb = size(nlist%list_lj_mdf, 1)
+        call forces_lj_mdf_avx(rx, ry, rz, box, rcutsq, &
+          nlist%list_lj_mdf, nlist%Total_lj_mdf, mb, ax, ay, az, ePot, &
+          AtomType, AtomId, nlocal, &
+          PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, &
+          MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
+          mtk%r_mdf, mtk%rcut)
+      end if
+
+      !** buck
+      if(any(PairPotential%pair_style == 'buck'))then
+        mb = size(nlist%list_buck, 1)
+        call forces_buck_avx(rx, ry, rz, box, rcutsq, &
+          nlist%list_buck, nlist%Total_buck, mb, ax, ay, az, ePot, &
+          AtomType, AtomId, nlocal, &
+          PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
+          MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
+      end if
+
+      !** buck mdf
+      if(any(PairPotential%pair_style == 'buck/mdf'))then
+        mb = size(nlist%list_buck_mdf, 1)
+        call forces_buck_mdf_avx(rx, ry, rz, box, rcutsq, &
+          nlist%list_buck_mdf, nlist%Total_buck_mdf, mb, ax, ay, az, ePot, &
+          AtomType, AtomId, nlocal, &
+          PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
+          MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
+          mtk%r_mdf, mtk%rcut)
+      end if
+    end associate
+  end subroutine compute_forces_pair
+
   !=============================================================================================================================
-  subroutine Forces_spme4(config,box,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box
-    real(dp), dimension(:), contiguous, intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
+  module subroutine compute_forces_spme4(mtk)
+    class(mtk_object), intent(inout) :: mtk
 
     integer :: atm,atype,i,j,k,ix,iy,iz,ierr
     real(pr), dimension(3) :: u,z1,z2,z3,z4
@@ -143,7 +656,7 @@ contains
     integer, dimension(3) :: iu
     real(pr), dimension(4,3) :: A, AAX
     real(pr), dimension(3) :: fvec
-    real(pr) :: boxinv,Volume, u_intra
+    real(pr) :: Volume, u_intra
     logical :: local(2)
 
     integer :: NumberOfSpecialBonds
@@ -154,10 +667,10 @@ contains
     real(pr) :: fac, qfac, Qr
     real(dp) :: ePot_self
 
-    associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomId=>config%AtomId, AtomType=>config%AtomType, &
-      local_index=>config%local_index, ghost_index=>config%ghost_index, NumberOfAtoms=>config%NumberOfAtoms, &
-      nlocal=>config%nlocal)
-    boxinv=1._pr/box
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, box=>mtk%box, &
+      boxinv=>mtk%boxinv, ax=>mtk%ax(:,6), ay=>mtk%ay(:,6), az=>mtk%az(:,6), ePot=>mtk%ePot(6), &
+      local_index=>mtk%local_index, ghost_index=>mtk%ghost_index, nlocal=>mtk%nlocal)
+
     Volume=box**3
     ePot=0._dp
     fac=1._pr/TWOPI/Volume
@@ -173,7 +686,9 @@ contains
       u(1)=real(Kf,pr)*(rx(atm)*boxinv-real(floor(rx(atm)*boxinv),pr))
       u(2)=real(Kf,pr)*(ry(atm)*boxinv-real(floor(ry(atm)*boxinv),pr))
       u(3)=real(Kf,pr)*(rz(atm)*boxinv-real(floor(rz(atm)*boxinv),pr))
+      u=modulo(u,real(Kf,pr))
       iu=floor(u)
+
 
       z1=u-iu
       A(1,1:3)=z1**3/6._pr
@@ -195,10 +710,13 @@ contains
       A(4,1:3)=z4**3/6._pr
       AAX(4,1:3)=3._pr*z4**2/6._pr
 
+!DIR$ UNROLL(4)
       do k=1,4
         iz=mod(Kf+iu(3)-k+1,Kf)+1
+!DIR$ UNROLL(4)
         do j=1,4
           iy=mod(Kf+iu(2)-j+1,Kf)+1
+!DIR$ UNROLL(4)
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
             Q(ix,iy,iz)=Q(ix,iy,iz)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
@@ -216,6 +734,7 @@ contains
 
     do k=1,Kf
       do j=1,Kf
+!DIR$ VECTOR ALWAYS
         do i=1,Kf
           Qinv(i,j,k)=PSI(i,j,k)*Qinv(i,j,k)
         end do
@@ -263,10 +782,13 @@ contains
 
       qfac = Charge(atype)*Kf*boxinv
       fvec=0._pr
+!DIR$ UNROLL(4)
       do k=1,4
         iz=mod(Kf+iu(3)-k+1,Kf)+1
+!DIR$ UNROLL(4)
         do j=1,4
           iy=mod(Kf+iu(2)-j+1,Kf)+1
+!DIR$ UNROLL(4)
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
             Qr = real(Qinv(ix,iy,iz),pr)
@@ -317,7 +839,7 @@ contains
       r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
       r12sq=r12(1)**2+r12(2)**2+r12(3)**2
       r12_m=sqrt(r12sq)
-      q1q2=PairPotential(type1,type2)%arg(4)/K_COULOMB
+      q1q2=PairPotential%q1q2(type1,type2)/K_COULOMB
       erfc_kr=erfc(alpha*r12_m)
       atmvirial=((erfc_kr-1._pr)/r12_m +2._pr*alpha_by_sqrt_pi*exp(-(alpha*r12_m)**2))
       fij=q1q2*atmvirial/r12sq
@@ -348,517 +870,553 @@ contains
 
     end associate
 
-  end subroutine Forces_spme4
+  end subroutine compute_forces_spme4
 
   !=============================================================================================================================
-  subroutine Forces_bond(config,box,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box
-    real(dp), dimension(:), intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
+  module subroutine compute_forces_bond(mtk)
+    class(mtk_object), intent(inout) :: mtk
 
     integer :: i, btype, type1,type2, ntypes
     integer :: atm1,atm2,gid1,gid2
     real(pr) :: r0, kb, fij, r12sq, r12_m
     real(pr), dimension(3) :: r12, force
-    real(pr) :: boxinv, u
+    real(pr) :: u
     logical :: local(2)
 
-    associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomType=>config%AtomType, &
-      local_index=>config%local_index, ghost_index=>config%ghost_index, nlocal=>config%nlocal)
-    boxinv=1._pr/box
-    ePot=0._dp
-    ax=0._dp
-    ay=0._dp
-    az=0._dp
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, box=>mtk%box, &
+      boxinv=>mtk%boxinv, ax=>mtk%ax(:,1), ay=>mtk%ay(:,1), az=>mtk%az(:,1), ePot=>mtk%ePot(1), &
+      local_index=>mtk%local_index, ghost_index=>mtk%ghost_index, nlocal=>mtk%nlocal)
 
-    if(.not. allocated(Bond))return
-    ntypes=size(Bond)
-    do btype=1,ntypes
-      select case(trim(Bond(btype)%Potential%style))
-      case ('harmonic')
-        r0=Bond(btype)%Potential%arg(1)
-        kb=Bond(btype)%Potential%arg(2)
-        do i=1,Bond(btype)%Total
-          gid1=Bond(btype)%AtomNumber(1,i)
-          gid2=Bond(btype)%AtomNumber(2,i)
+      ePot=0._dp
+      ax=0._dp
+      ay=0._dp
+      az=0._dp
 
-          local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0) /)
-          if(.not. any(local))cycle
-          if(local(1))then
-            atm1=local_index(gid1)
-          else
-            atm1=ghost_index(gid1)
-          end if
-          if(local(2))then
-            atm2=local_index(gid2)
-          else
-            atm2=ghost_index(gid2)
-          end if
-          type1=AtomType(gid1)
-          type2=AtomType(gid2)
-          r12(1)=rx(atm1)-rx(atm2)
-          r12(2)=ry(atm1)-ry(atm2)
-          r12(3)=rz(atm1)-rz(atm2)
-          r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
-          r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
-          r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
-          r12sq=r12(1)**2+r12(2)**2+r12(3)**2
-          r12_m=sqrt(r12sq)
-          u=kb*(r12_m-r0)**2
-          fij=-2._pr*kb*(r12_m-r0)/r12_m
-          force(1)=fij*r12(1)
-          force(2)=fij*r12(2)
-          force(3)=fij*r12(3)
-          if(local(1))then
-            ax(atm1)=ax(atm1)+force(1)*MassInv(type1)
-            ay(atm1)=ay(atm1)+force(2)*MassInv(type1)
-            az(atm1)=az(atm1)+force(3)*MassInv(type1)
-            ePot=ePot+u/2._pr
-          end if
-          if(local(2))then
-            ax(atm2)=ax(atm2)-force(1)*MassInv(type2)
-            ay(atm2)=ay(atm2)-force(2)*MassInv(type2)
-            az(atm2)=az(atm2)-force(3)*MassInv(type2)
-            ePot=ePot+u/2._pr
-          end if
-        end do
-      end select
-    end do
+      if(.not. allocated(Bond))return
+      ntypes=size(Bond)
+      do btype=1,ntypes
+        select case(trim(BondPotential(btype)%style))
+        case ('harmonic')
+          r0=BondPotential(btype)%arg(1)
+          kb=BondPotential(btype)%arg(2)
+          do i=1,Bond(btype)%Total
+            gid1=Bond(btype)%AtomNumber(1,i)
+            gid2=Bond(btype)%AtomNumber(2,i)
+
+            local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0) /)
+            if(local(1))then
+              atm1=local_index(gid1)
+            else
+              atm1=ghost_index(gid1)
+            end if
+            if(local(2))then
+              atm2=local_index(gid2)
+            else
+              atm2=ghost_index(gid2)
+            end if
+            type1=AtomType(gid1)
+            type2=AtomType(gid2)
+            r12(1)=rx(atm1)-rx(atm2)
+            r12(2)=ry(atm1)-ry(atm2)
+            r12(3)=rz(atm1)-rz(atm2)
+            r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
+            r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
+            r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
+            r12sq=r12(1)**2+r12(2)**2+r12(3)**2
+            r12_m=sqrt(r12sq)
+            u=kb*(r12_m-r0)**2
+            fij=-2._pr*kb*(r12_m-r0)/r12_m
+            force(1)=fij*r12(1)
+            force(2)=fij*r12(2)
+            force(3)=fij*r12(3)
+            if(local(1))then
+              ax(atm1)=ax(atm1)+force(1)*MassInv(type1)
+              ay(atm1)=ay(atm1)+force(2)*MassInv(type1)
+              az(atm1)=az(atm1)+force(3)*MassInv(type1)
+              ePot=ePot+u/2._pr
+            end if
+            if(local(2))then
+              ax(atm2)=ax(atm2)-force(1)*MassInv(type2)
+              ay(atm2)=ay(atm2)-force(2)*MassInv(type2)
+              az(atm2)=az(atm2)-force(3)*MassInv(type2)
+              ePot=ePot+u/2._pr
+            end if
+          end do
+        end select
+      end do
     end associate
-  end subroutine Forces_bond
+  end subroutine compute_forces_bond
 
-  subroutine Forces_angle(config,box,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box
-    real(dp), dimension(:), intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
+  module subroutine compute_forces_angle(mtk)
+    class(mtk_object), intent(inout) :: mtk
 
     integer :: i, atype, type1,type2, type3, ntypes
     integer :: atm1,atm2, atm3, gid1,gid2,gid3
     real(pr) :: theta0, ktheta, costheta, sintheta, theta, fij
     real(pr) :: r12sq, r12_m, r32sq, r32_m
     real(pr), dimension(3) :: r12, r32, force1, force3
-    real(pr) :: boxinv, u
+    real(pr) :: u
     logical :: local(3)
 
-    associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomType=>config%AtomType, &
-      local_index=>config%local_index, ghost_index=>config%ghost_index, nlocal=>config%nlocal)
-    boxinv=1._pr/box
-    ePot=0._dp
-    ax=0._dp
-    ay=0._dp
-    az=0._dp
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, box=>mtk%box, &
+      boxinv=>mtk%boxinv, ax=>mtk%ax(:,2), ay=>mtk%ay(:,2), az=>mtk%az(:,2), ePot=>mtk%ePot(2), &
+      local_index=>mtk%local_index, ghost_index=>mtk%ghost_index, nlocal=>mtk%nlocal)
 
-    if(.not. allocated(Angle))return
-    ntypes=size(Angle)
-    do atype=1,ntypes
-      select case(trim(Angle(atype)%Potential%style))
-      case ('harmonic')
-        theta0=Angle(atype)%Potential%arg(1)
-        ktheta=Angle(atype)%Potential%arg(2)
-        do i=1,Angle(atype)%Total
-          gid1=Angle(atype)%AtomNumber(1,i)
-          gid2=Angle(atype)%AtomNumber(2,i)
-          gid3=Angle(atype)%AtomNumber(3,i)
+      ePot=0._dp
+      ax=0._dp
+      ay=0._dp
+      az=0._dp
 
-          local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0)/)
-          if(.not. any(local))cycle
-          if(local(1))then
-            atm1=local_index(gid1)
-          else
-            atm1=ghost_index(gid1)
-          end if
-          if(local(2))then
-            atm2=local_index(gid2)
-          else
-            atm2=ghost_index(gid2)
-          end if
-          if(local(3))then
-            atm3=local_index(gid3)
-          else
-            atm3=ghost_index(gid3)
-          end if
-          type1=AtomType(gid1)
-          type2=AtomType(gid2)
-          type3=AtomType(gid3)
-          r12(1)=rx(atm1)-rx(atm2)
-          r12(2)=ry(atm1)-ry(atm2)
-          r12(3)=rz(atm1)-rz(atm2)
-          r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
-          r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
-          r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
-          r12sq=r12(1)**2+r12(2)**2+r12(3)**2
-          r12_m=sqrt(r12sq)
-          r32(1)=rx(atm3)-rx(atm2)
-          r32(2)=ry(atm3)-ry(atm2)
-          r32(3)=rz(atm3)-rz(atm2)
-          r32(1)=r32(1)-box*real(floor(r32(1)*boxinv+0.5_pr),pr)
-          r32(2)=r32(2)-box*real(floor(r32(2)*boxinv+0.5_pr),pr)
-          r32(3)=r32(3)-box*real(floor(r32(3)*boxinv+0.5_pr),pr)
-          r32sq=r32(1)**2+r32(2)**2+r32(3)**2
-          r32_m=sqrt(r32sq)
+      if(.not. allocated(Angle))return
+      ntypes=size(Angle)
+      do atype=1,ntypes
+        select case(trim(AnglePotential(atype)%style))
+        case ('harmonic')
+          theta0=AnglePotential(atype)%arg(1)
+          ktheta=AnglePotential(atype)%arg(2)
+          do i=1,Angle(atype)%Total
+            gid1=Angle(atype)%AtomNumber(1,i)
+            gid2=Angle(atype)%AtomNumber(2,i)
+            gid3=Angle(atype)%AtomNumber(3,i)
 
-          costheta=dot_product(r12,r32)/(r12_m*r32_m)
-          sintheta=sqrt(1._pr-costheta**2)
-          theta=acos(costheta)
+            local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0)/)
+            if(local(1))then
+              atm1=local_index(gid1)
+            else
+              atm1=ghost_index(gid1)
+            end if
+            if(local(2))then
+              atm2=local_index(gid2)
+            else
+              atm2=ghost_index(gid2)
+            end if
+            if(local(3))then
+              atm3=local_index(gid3)
+            else
+              atm3=ghost_index(gid3)
+            end if
+            type1=AtomType(gid1)
+            type2=AtomType(gid2)
+            type3=AtomType(gid3)
+            r12(1)=rx(atm1)-rx(atm2)
+            r12(2)=ry(atm1)-ry(atm2)
+            r12(3)=rz(atm1)-rz(atm2)
+            r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
+            r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
+            r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
+            r12sq=r12(1)**2+r12(2)**2+r12(3)**2
+            r12_m=sqrt(r12sq)
+            r32(1)=rx(atm3)-rx(atm2)
+            r32(2)=ry(atm3)-ry(atm2)
+            r32(3)=rz(atm3)-rz(atm2)
+            r32(1)=r32(1)-box*real(floor(r32(1)*boxinv+0.5_pr),pr)
+            r32(2)=r32(2)-box*real(floor(r32(2)*boxinv+0.5_pr),pr)
+            r32(3)=r32(3)-box*real(floor(r32(3)*boxinv+0.5_pr),pr)
+            r32sq=r32(1)**2+r32(2)**2+r32(3)**2
+            r32_m=sqrt(r32sq)
 
-          u=ktheta*(theta-theta0)**2
-          fij=2._pr*ktheta*(theta-theta0)/sintheta
+            costheta=dot_product(r12,r32)/(r12_m*r32_m)
+            sintheta=sqrt(1._pr-costheta**2)
+            theta=acos(costheta)
 
-          force1(1)=fij*(r32(1)/(r12_m*r32_m)-costheta*r12(1)/r12sq)
-          force1(2)=fij*(r32(2)/(r12_m*r32_m)-costheta*r12(2)/r12sq)
-          force1(3)=fij*(r32(3)/(r12_m*r32_m)-costheta*r12(3)/r12sq)
-          force3(1)=fij*(r12(1)/(r12_m*r32_m)-costheta*r32(1)/r32sq)
-          force3(2)=fij*(r12(2)/(r12_m*r32_m)-costheta*r32(2)/r32sq)
-          force3(3)=fij*(r12(3)/(r12_m*r32_m)-costheta*r32(3)/r32sq)
-          if(local(1))then
-            ax(atm1)=ax(atm1)+force1(1)*MassInv(type1)
-            ay(atm1)=ay(atm1)+force1(2)*MassInv(type1)
-            az(atm1)=az(atm1)+force1(3)*MassInv(type1)
-            ePot=ePot+u/3._pr
-          end if
-          if(local(3))then
-            ax(atm3)=ax(atm3)+force3(1)*MassInv(type3)
-            ay(atm3)=ay(atm3)+force3(2)*MassInv(type3)
-            az(atm3)=az(atm3)+force3(3)*MassInv(type3)
-            ePot=ePot+u/3._pr
-          end if
-          if(local(2))then
-            ax(atm2)=ax(atm2)-(force1(1)+force3(1))*MassInv(type2)
-            ay(atm2)=ay(atm2)-(force1(2)+force3(2))*MassInv(type2)
-            az(atm2)=az(atm2)-(force1(3)+force3(3))*MassInv(type2)
-            ePot=ePot+u/3._pr
-          end if
-        end do
-      end select
-    end do
+            u=ktheta*(theta-theta0)**2
+            fij=2._pr*ktheta*(theta-theta0)/sintheta
+
+            force1(1)=fij*(r32(1)/(r12_m*r32_m)-costheta*r12(1)/r12sq)
+            force1(2)=fij*(r32(2)/(r12_m*r32_m)-costheta*r12(2)/r12sq)
+            force1(3)=fij*(r32(3)/(r12_m*r32_m)-costheta*r12(3)/r12sq)
+            force3(1)=fij*(r12(1)/(r12_m*r32_m)-costheta*r32(1)/r32sq)
+            force3(2)=fij*(r12(2)/(r12_m*r32_m)-costheta*r32(2)/r32sq)
+            force3(3)=fij*(r12(3)/(r12_m*r32_m)-costheta*r32(3)/r32sq)
+            if(local(1))then
+              ax(atm1)=ax(atm1)+force1(1)*MassInv(type1)
+              ay(atm1)=ay(atm1)+force1(2)*MassInv(type1)
+              az(atm1)=az(atm1)+force1(3)*MassInv(type1)
+              ePot=ePot+u/3._pr
+            end if
+            if(local(3))then
+              ax(atm3)=ax(atm3)+force3(1)*MassInv(type3)
+              ay(atm3)=ay(atm3)+force3(2)*MassInv(type3)
+              az(atm3)=az(atm3)+force3(3)*MassInv(type3)
+              ePot=ePot+u/3._pr
+            end if
+            if(local(2))then
+              ax(atm2)=ax(atm2)-(force1(1)+force3(1))*MassInv(type2)
+              ay(atm2)=ay(atm2)-(force1(2)+force3(2))*MassInv(type2)
+              az(atm2)=az(atm2)-(force1(3)+force3(3))*MassInv(type2)
+              ePot=ePot+u/3._pr
+            end if
+          end do
+        end select
+      end do
     end associate
-  end subroutine Forces_angle
+  end subroutine compute_forces_angle
 
-  subroutine Forces_dihedral(config,box,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box
-    real(dp), dimension(:), intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
+  module subroutine compute_forces_dihedral(mtk)
+    class(mtk_object), intent(inout) :: mtk
 
     integer :: i, dtype, type1, type2, type3, type4, ntypes
     integer :: atm1, atm2, atm3, atm4, gid1, gid2, gid3, gid4
-    integer :: count_local
     real(pr) :: k1, k2, k3, k4
     real(pr) :: fij, cosphi, cos2phi, cos3phi, cos4phi, m, n
     real(pr), dimension(3) :: r12, r23, r34, mvec, nvec
     real(pr), dimension(3) :: f1, f2, force1, force2, force3, force4
-    real(pr) :: boxinv
+    real(pr) :: u
+    logical :: local(4)
 
-!!$    associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomType=>config%AtomType, &
-!!$      AtomIndex=>config%AtomIndex, nlocal=>config%nlocal)
-!!$    boxinv=1._pr/box
-    ePot=0._dp
-    ax=0._dp
-    ay=0._dp
-    az=0._dp
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, box=>mtk%box, &
+      boxinv=>mtk%boxinv, ax=>mtk%ax(:,3), ay=>mtk%ay(:,3), az=>mtk%az(:,3), ePot=>mtk%ePot(3), &
+      local_index=>mtk%local_index, ghost_index=>mtk%ghost_index, nlocal=>mtk%nlocal)
 
-!!$    if(.not. allocated(Dihedral))return
-!!$    ntypes=size(Dihedral)
-!!$    do dtype=1,ntypes
-!!$      select case(trim(Dihedral(dtype)%Potential%style))
-!!$      case ('opls')
-!!$        k1=Dihedral(dtype)%Potential%arg(1)
-!!$        k2=Dihedral(dtype)%Potential%arg(2)
-!!$        k3=Dihedral(dtype)%Potential%arg(3)
-!!$        k4=Dihedral(dtype)%Potential%arg(4)
-!!$        do i=1,Dihedral(dtype)%Total
-!!$          gid1=Dihedral(dtype)%AtomNumber(1,i)
-!!$          gid2=Dihedral(dtype)%AtomNumber(2,i)
-!!$          gid3=Dihedral(dtype)%AtomNumber(3,i)
-!!$          gid4=Dihedral(dtype)%AtomNumber(4,i)
-!!$          atm1=AtomIndex(gid1)
-!!$          if(atm1 == 0)cycle
-!!$          atm2=AtomIndex(gid2)
-!!$          atm3=AtomIndex(gid3)
-!!$          atm4=AtomIndex(gid4)
-!!$          count_local=0
-!!$          if(atm1 <= nlocal) count_local=count_local+1
-!!$          if(atm2 <= nlocal) count_local=count_local+1
-!!$          if(atm3 <= nlocal) count_local=count_local+1
-!!$          if(atm4 <= nlocal) count_local=count_local+1
-!!$          if(count_local == 0)cycle
-!!$          type1=AtomType(gid1)
-!!$          type2=AtomType(gid2)
-!!$          type3=AtomType(gid3)
-!!$          type4=AtomType(gid4)
-!!$          r12(1)=rx(atm1)-rx(atm2)
-!!$          r12(2)=ry(atm1)-ry(atm2)
-!!$          r12(3)=rz(atm1)-rz(atm2)
-!!$          r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
-!!$          r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
-!!$          r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
-!!$          r23(1)=rx(atm2)-rx(atm3)
-!!$          r23(2)=ry(atm2)-ry(atm3)
-!!$          r23(3)=rz(atm2)-rz(atm3)
-!!$          r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
-!!$          r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
-!!$          r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
-!!$          r34(1)=rx(atm3)-rx(atm4)
-!!$          r34(2)=ry(atm3)-ry(atm4)
-!!$          r34(3)=rz(atm3)-rz(atm4)
-!!$          r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
-!!$          r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
-!!$          r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
-!!$
-!!$          mvec=CROSS_PRODUCT(r12,r23)
-!!$          m=sqrt(mvec(1)**2+mvec(2)**2+mvec(3)**2)
-!!$          mvec=mvec/m
-!!$          nvec=CROSS_PRODUCT(r23,r34)
-!!$          n=sqrt(nvec(1)**2+nvec(2)**2+nvec(3)**2)
-!!$          nvec=nvec/n
-!!$
-!!$          cosphi=dot_product(mvec,nvec)
-!!$          cos2phi=2._pr*cosphi**2-1._pr
-!!$          cos3phi=4._pr*cosphi**3-3._pr*cosphi
-!!$          cos4phi=2._pr*cos2phi**2-1._pr
-!!$
-!!$          f1=CROSS_PRODUCT(nvec,mvec)
-!!$          f1=CROSS_PRODUCT(mvec,f1)/m
-!!$          f2=CROSS_PRODUCT(mvec,nvec)
-!!$          f2=CROSS_PRODUCT(nvec,f2)/n
-!!$
-!!$          force1=CROSS_PRODUCT(r23,f1)
-!!$          force2=CROSS_PRODUCT(f1,(r12+r23))+CROSS_PRODUCT(r34,f2)
-!!$          force3=CROSS_PRODUCT(f2,(r34+r23))+CROSS_PRODUCT(r12,f1)
-!!$          force4=CROSS_PRODUCT(r23,f2)
-!!$
-!!$          ePot=ePot+0.5_pr*(k1*(1+cosphi)+k2*(1-cos2phi)+k3*(1+cos3phi)+k4*(1-cos4phi))*count_local/4._pr
-!!$          fij=0.5_pr*k1-2._pr*k2*cosphi+k3*(6._pr*cosphi**2-1.5_pr)-8._pr*k4*cos2phi*cosphi
-!!$
-!!$          if(atm1 <= nlocal)then
-!!$            ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
-!!$            ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
-!!$            az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
-!!$          end if
-!!$          if(atm2 <= nlocal)then
-!!$            ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
-!!$            ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
-!!$            az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
-!!$          end if
-!!$          if(atm3 <= nlocal)then
-!!$            ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
-!!$            ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
-!!$            az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
-!!$          end if
-!!$          if(atm4 <= nlocal)then
-!!$            ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
-!!$            ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
-!!$            az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
-!!$          end if
-!!$
-!!$        end do
-!!$      end select
-!!$    end do
-!!$    end associate
-  end subroutine Forces_dihedral
+      ePot=0._dp
+      ax=0._dp
+      ay=0._dp
+      az=0._dp
 
-  subroutine Forces_improper(config,box,ax,ay,az,ePot)
-    type(config_object), intent(in) :: config
-    real(pr), intent(in) :: box
-    real(dp), dimension(:), intent(out) :: ax, ay, az
-    real(dp), intent(out) :: ePot
+      if(.not. allocated(Dihedral))return
+      ntypes=size(Dihedral)
+      do dtype=1,ntypes
+        select case(trim(DihedralPotential(dtype)%style))
+        case ('opls')
+          k1=DihedralPotential(dtype)%arg(1)
+          k2=DihedralPotential(dtype)%arg(2)
+          k3=DihedralPotential(dtype)%arg(3)
+          k4=DihedralPotential(dtype)%arg(4)
+          do i=1,Dihedral(dtype)%Total
+            gid1=Dihedral(dtype)%AtomNumber(1,i)
+            gid2=Dihedral(dtype)%AtomNumber(2,i)
+            gid3=Dihedral(dtype)%AtomNumber(3,i)
+            gid4=Dihedral(dtype)%AtomNumber(4,i)
+
+            local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4) /=0) /)
+            if(local(1))then
+              atm1=local_index(gid1)
+            else
+              atm1=ghost_index(gid1)
+            end if
+            if(local(2))then
+              atm2=local_index(gid2)
+            else
+              atm2=ghost_index(gid2)
+            end if
+            if(local(3))then
+              atm3=local_index(gid3)
+            else
+              atm3=ghost_index(gid3)
+            end if
+            if(local(4))then
+              atm4=local_index(gid4)
+            else
+              atm4=ghost_index(gid4)
+            end if
+
+            type1=AtomType(gid1)
+            type2=AtomType(gid2)
+            type3=AtomType(gid3)
+            type4=AtomType(gid4)
+            r12(1)=rx(atm1)-rx(atm2)
+            r12(2)=ry(atm1)-ry(atm2)
+            r12(3)=rz(atm1)-rz(atm2)
+            r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
+            r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
+            r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
+            r23(1)=rx(atm2)-rx(atm3)
+            r23(2)=ry(atm2)-ry(atm3)
+            r23(3)=rz(atm2)-rz(atm3)
+            r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
+            r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
+            r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
+            r34(1)=rx(atm3)-rx(atm4)
+            r34(2)=ry(atm3)-ry(atm4)
+            r34(3)=rz(atm3)-rz(atm4)
+            r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
+            r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
+            r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
+
+            mvec=CROSS_PRODUCT(r12,r23)
+            m=sqrt(mvec(1)**2+mvec(2)**2+mvec(3)**2)
+            mvec=mvec/m
+            nvec=CROSS_PRODUCT(r23,r34)
+            n=sqrt(nvec(1)**2+nvec(2)**2+nvec(3)**2)
+            nvec=nvec/n
+
+            cosphi=dot_product(mvec,nvec)
+            cos2phi=2._pr*cosphi**2-1._pr
+            cos3phi=4._pr*cosphi**3-3._pr*cosphi
+            cos4phi=2._pr*cos2phi**2-1._pr
+
+            f1=CROSS_PRODUCT(nvec,mvec)
+            f1=CROSS_PRODUCT(mvec,f1)/m
+            f2=CROSS_PRODUCT(mvec,nvec)
+            f2=CROSS_PRODUCT(nvec,f2)/n
+
+            force1=CROSS_PRODUCT(r23,f1)
+            force2=CROSS_PRODUCT(f1,(r12+r23))+CROSS_PRODUCT(r34,f2)
+            force3=CROSS_PRODUCT(f2,(r34+r23))+CROSS_PRODUCT(r12,f1)
+            force4=CROSS_PRODUCT(r23,f2)
+
+            u=0.5_pr*(k1*(1+cosphi)+k2*(1-cos2phi)+k3*(1+cos3phi)+k4*(1-cos4phi))
+            fij=0.5_pr*k1-2._pr*k2*cosphi+k3*(6._pr*cosphi**2-1.5_pr)-8._pr*k4*cos2phi*cosphi
+
+            if(local(1))then
+              ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
+              ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
+              az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(2))then
+              ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
+              ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
+              az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(3))then
+              ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
+              ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
+              az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(4))then
+              ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
+              ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
+              az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
+              ePot=ePot+u/4._pr
+            end if
+          end do
+        end select
+      end do
+    end associate
+  end subroutine compute_forces_dihedral
+
+  module subroutine compute_forces_improper(mtk)
+    class(mtk_object), intent(inout) :: mtk
 
     integer :: i, itype, type1, type2, type3, type4, ntypes
     integer :: atm1, atm2, atm3, atm4, gid1, gid2, gid3, gid4
-    integer :: count_local
     real(pr) :: K, K2, K4
     integer :: d
     real(pr) :: fij, cosphi, cos2phi, cos3phi, cos4phi, m, n, dsq, msq, TP
     real(pr), dimension(3) :: r12, r23, r34, r13, r24, mvec, nvec
     real(pr), dimension(3) :: f1, f2, force1, force2, force3, force4
-    real(pr) :: boxinv
+    real(pr) :: u
+    logical :: local(4)
 
-!!$    associate(rx=>config%rx, ry=>config%ry, rz=>config%rz, AtomType=>config%AtomType, &
-!!$      AtomIndex=>config%AtomIndex, nlocal=>config%nlocal)
-!!$    boxinv=1._pr/box
-    ePot=0._dp
-    ax=0._dp
-    ay=0._dp
-    az=0._dp
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, box=>mtk%box, &
+      boxinv=>mtk%boxinv, ax=>mtk%ax(:,4), ay=>mtk%ay(:,4), az=>mtk%az(:,4), ePot=>mtk%ePot(4), &
+      local_index=>mtk%local_index, ghost_index=>mtk%ghost_index, nlocal=>mtk%nlocal)
 
-!!$    if(.not. allocated(Improper))return
-!!$    ntypes=size(Improper)
-!!$    do itype=1,ntypes
-!!$      select case(trim(Improper(itype)%Potential%style))
-!!$      case ('cvff_2')
-!!$        K=Improper(itype)%Potential%arg(1)
-!!$        d=Improper(itype)%Potential%iarg(1)
-!!$        do i=1,Improper(itype)%Total
-!!$          gid1=Improper(itype)%AtomNumber(1,i)
-!!$          gid2=Improper(itype)%AtomNumber(2,i)
-!!$          gid3=Improper(itype)%AtomNumber(3,i)
-!!$          gid4=Improper(itype)%AtomNumber(4,i)
-!!$          atm1=AtomIndex(gid1)
-!!$          if(atm1 == 0)cycle
-!!$          atm2=AtomIndex(gid2)
-!!$          atm3=AtomIndex(gid3)
-!!$          atm4=AtomIndex(gid4)
-!!$          count_local=0
-!!$          if(atm1 <= nlocal) count_local=count_local+1
-!!$          if(atm2 <= nlocal) count_local=count_local+1
-!!$          if(atm3 <= nlocal) count_local=count_local+1
-!!$          if(atm4 <= nlocal) count_local=count_local+1
-!!$          if(count_local == 0)cycle
-!!$          type1=AtomType(gid1)
-!!$          type2=AtomType(gid2)
-!!$          type3=AtomType(gid3)
-!!$          type4=AtomType(gid4)
-!!$          r12(1)=rx(atm1)-rx(atm2)
-!!$          r12(2)=ry(atm1)-ry(atm2)
-!!$          r12(3)=rz(atm1)-rz(atm2)
-!!$          r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
-!!$          r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
-!!$          r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
-!!$          r23(1)=rx(atm2)-rx(atm3)
-!!$          r23(2)=ry(atm2)-ry(atm3)
-!!$          r23(3)=rz(atm2)-rz(atm3)
-!!$          r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
-!!$          r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
-!!$          r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
-!!$          r34(1)=rx(atm3)-rx(atm4)
-!!$          r34(2)=ry(atm3)-ry(atm4)
-!!$          r34(3)=rz(atm3)-rz(atm4)
-!!$          r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
-!!$          r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
-!!$          r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
-!!$
-!!$          mvec=CROSS_PRODUCT(r12,r23)
-!!$          m=sqrt(mvec(1)**2+mvec(2)**2+mvec(3)**2)
-!!$          mvec=mvec/m
-!!$          nvec=CROSS_PRODUCT(r23,r34)
-!!$          n=sqrt(nvec(1)**2+nvec(2)**2+nvec(3)**2)
-!!$          nvec=nvec/n
-!!$
-!!$          cosphi=dot_product(mvec,nvec)
-!!$          cos2phi=2._pr*cosphi**2-1._pr
-!!$
-!!$          f1=CROSS_PRODUCT(nvec,mvec)
-!!$          f1=CROSS_PRODUCT(mvec,f1)/m
-!!$          f2=CROSS_PRODUCT(mvec,nvec)
-!!$          f2=CROSS_PRODUCT(nvec,f2)/n
-!!$
-!!$          force1=CROSS_PRODUCT(r23,f1)
-!!$          force2=CROSS_PRODUCT(f1,(r12+r23))+CROSS_PRODUCT(r34,f2)
-!!$          force3=CROSS_PRODUCT(f2,(r34+r23))+CROSS_PRODUCT(r12,f1)
-!!$          force4=CROSS_PRODUCT(r23,f2)
-!!$
-!!$          ePot=ePot+K*(1._pr+d*cos2phi)*count_local/4._pr
-!!$          fij=4._pr*K*d*cosphi
-!!$
-!!$          if(atm1 <= nlocal)then
-!!$            ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
-!!$            ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
-!!$            az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
-!!$          end if
-!!$          if(atm2 <= nlocal)then
-!!$            ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
-!!$            ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
-!!$            az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
-!!$          end if
-!!$          if(atm3 <= nlocal)then
-!!$            ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
-!!$            ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
-!!$            az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
-!!$          end if
-!!$          if(atm4 <= nlocal)then
-!!$            ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
-!!$            ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
-!!$            az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
-!!$          end if
-!!$
-!!$        end do
-!!$      case ('distance')
-!!$        K2=Improper(itype)%Potential%arg(1)
-!!$        K4=Improper(itype)%Potential%arg(2)
-!!$        do i=1,Improper(itype)%Total
-!!$          gid1=Improper(itype)%AtomNumber(1,i)
-!!$          gid2=Improper(itype)%AtomNumber(2,i)
-!!$          gid3=Improper(itype)%AtomNumber(3,i)
-!!$          gid4=Improper(itype)%AtomNumber(4,i)
-!!$          atm1=AtomIndex(gid1)
-!!$          if(atm1 == 0)cycle
-!!$          atm2=AtomIndex(gid2)
-!!$          atm3=AtomIndex(gid3)
-!!$          atm4=AtomIndex(gid4)
-!!$          count_local=0
-!!$          if(atm1 <= nlocal) count_local=count_local+1
-!!$          if(atm2 <= nlocal) count_local=count_local+1
-!!$          if(atm3 <= nlocal) count_local=count_local+1
-!!$          if(atm4 <= nlocal) count_local=count_local+1
-!!$          if(count_local == 0)cycle
-!!$          type1=AtomType(gid1)
-!!$          type2=AtomType(gid2)
-!!$          type3=AtomType(gid3)
-!!$          type4=AtomType(gid4)
-!!$          r12(1)=rx(atm1)-rx(atm2)
-!!$          r12(2)=ry(atm1)-ry(atm2)
-!!$          r12(3)=rz(atm1)-rz(atm2)
-!!$          r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
-!!$          r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
-!!$          r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
-!!$          r23(1)=rx(atm2)-rx(atm3)
-!!$          r23(2)=ry(atm2)-ry(atm3)
-!!$          r23(3)=rz(atm2)-rz(atm3)
-!!$          r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
-!!$          r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
-!!$          r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
-!!$          r34(1)=rx(atm3)-rx(atm4)
-!!$          r34(2)=ry(atm3)-ry(atm4)
-!!$          r34(3)=rz(atm3)-rz(atm4)
-!!$          r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
-!!$          r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
-!!$          r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
-!!$          r13=r12+r23
-!!$          r24=r23+r34
-!!$
-!!$          mvec=CROSS_PRODUCT(r23,r34)
-!!$          msq=mvec(1)**2+mvec(2)**2+mvec(3)**2
-!!$          TP=dot_product(r12,mvec)/msq
-!!$          nvec=TP*mvec
-!!$          dsq=(dot_product(r12,mvec))**2/msq
-!!$
-!!$          force1=2._pr*nvec
-!!$          force2=-2._pr*TP*CROSS_PRODUCT(r13-nvec,r34)
-!!$          force3=2._pr*TP*CROSS_PRODUCT(r12-nvec,r24)
-!!$          force4=-2._pr*TP*CROSS_PRODUCT(r12-nvec,r23)
-!!$
-!!$          ePot=ePot+(K2*dsq+K4*dsq*dsq)*count_local/4._pr
-!!$          fij=-K2-2._pr*K4*dsq
-!!$
-!!$          if(atm1 <= nlocal)then
-!!$            ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
-!!$            ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
-!!$            az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
-!!$          end if
-!!$          if(atm2 <= nlocal)then
-!!$            ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
-!!$            ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
-!!$            az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
-!!$          end if
-!!$          if(atm3 <= nlocal)then
-!!$            ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
-!!$            ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
-!!$            az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
-!!$          end if
-!!$          if(atm4 <= nlocal)then
-!!$            ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
-!!$            ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
-!!$            az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
-!!$          end if
-!!$
-!!$        end do
-!!$      end select
-!!$    end do
-!!$
-!!$    end associate
-  end subroutine Forces_improper
+      ePot=0._dp
+      ax=0._dp
+      ay=0._dp
+      az=0._dp
 
-end module forces
+      if(.not. allocated(Improper))return
+      ntypes=size(Improper)
+      do itype=1,ntypes
+        select case(trim(ImproperPotential(itype)%style))
+        case ('cvff_2')
+          K=ImproperPotential(itype)%arg(1)
+          d=ImproperPotential(itype)%iarg(1)
+          do i=1,Improper(itype)%Total
+            gid1=Improper(itype)%AtomNumber(1,i)
+            gid2=Improper(itype)%AtomNumber(2,i)
+            gid3=Improper(itype)%AtomNumber(3,i)
+            gid4=Improper(itype)%AtomNumber(4,i)
+
+            local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4)) /=0 /)
+            if(local(1))then
+              atm1=local_index(gid1)
+            else
+              atm1=ghost_index(gid1)
+            end if
+            if(local(2))then
+              atm2=local_index(gid2)
+            else
+              atm2=ghost_index(gid2)
+            end if
+            if(local(3))then
+              atm3=local_index(gid3)
+            else
+              atm3=ghost_index(gid3)
+            end if
+            if(local(4))then
+              atm4=local_index(gid4)
+            else
+              atm4=ghost_index(gid4)
+            end if
+
+            type1=AtomType(gid1)
+            type2=AtomType(gid2)
+            type3=AtomType(gid3)
+            type4=AtomType(gid4)
+            r12(1)=rx(atm1)-rx(atm2)
+            r12(2)=ry(atm1)-ry(atm2)
+            r12(3)=rz(atm1)-rz(atm2)
+            r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
+            r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
+            r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
+            r23(1)=rx(atm2)-rx(atm3)
+            r23(2)=ry(atm2)-ry(atm3)
+            r23(3)=rz(atm2)-rz(atm3)
+            r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
+            r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
+            r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
+            r34(1)=rx(atm3)-rx(atm4)
+            r34(2)=ry(atm3)-ry(atm4)
+            r34(3)=rz(atm3)-rz(atm4)
+            r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
+            r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
+            r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
+
+            mvec=CROSS_PRODUCT(r12,r23)
+            m=sqrt(mvec(1)**2+mvec(2)**2+mvec(3)**2)
+            mvec=mvec/m
+            nvec=CROSS_PRODUCT(r23,r34)
+            n=sqrt(nvec(1)**2+nvec(2)**2+nvec(3)**2)
+            nvec=nvec/n
+
+            cosphi=dot_product(mvec,nvec)
+            cos2phi=2._pr*cosphi**2-1._pr
+
+            f1=CROSS_PRODUCT(nvec,mvec)
+            f1=CROSS_PRODUCT(mvec,f1)/m
+            f2=CROSS_PRODUCT(mvec,nvec)
+            f2=CROSS_PRODUCT(nvec,f2)/n
+
+            force1=CROSS_PRODUCT(r23,f1)
+            force2=CROSS_PRODUCT(f1,(r12+r23))+CROSS_PRODUCT(r34,f2)
+            force3=CROSS_PRODUCT(f2,(r34+r23))+CROSS_PRODUCT(r12,f1)
+            force4=CROSS_PRODUCT(r23,f2)
+
+            u=K*(1._pr+d*cos2phi)
+            fij=4._pr*K*d*cosphi
+
+            if(local(1))then
+              ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
+              ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
+              az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(2))then
+              ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
+              ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
+              az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(3))then
+              ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
+              ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
+              az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(4))then
+              ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
+              ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
+              az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
+              ePot=ePot+u/4._pr
+            end if
+
+          end do
+        case ('distance')
+          K2=ImproperPotential(itype)%arg(1)
+          K4=ImproperPotential(itype)%arg(2)
+          do i=1,Improper(itype)%Total
+            gid1=Improper(itype)%AtomNumber(1,i)
+            gid2=Improper(itype)%AtomNumber(2,i)
+            gid3=Improper(itype)%AtomNumber(3,i)
+            gid4=Improper(itype)%AtomNumber(4,i)
+
+            local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4)) /=0 /)
+            if(local(1))then
+              atm1=local_index(gid1)
+            else
+              atm1=ghost_index(gid1)
+            end if
+            if(local(2))then
+              atm2=local_index(gid2)
+            else
+              atm2=ghost_index(gid2)
+            end if
+            if(local(3))then
+              atm3=local_index(gid3)
+            else
+              atm3=ghost_index(gid3)
+            end if
+            if(local(4))then
+              atm4=local_index(gid4)
+            else
+              atm4=ghost_index(gid4)
+            end if
+
+            type1=AtomType(gid1)
+            type2=AtomType(gid2)
+            type3=AtomType(gid3)
+            type4=AtomType(gid4)
+            r12(1)=rx(atm1)-rx(atm2)
+            r12(2)=ry(atm1)-ry(atm2)
+            r12(3)=rz(atm1)-rz(atm2)
+            r12(1)=r12(1)-box*real(floor(r12(1)*boxinv+0.5_pr),pr)
+            r12(2)=r12(2)-box*real(floor(r12(2)*boxinv+0.5_pr),pr)
+            r12(3)=r12(3)-box*real(floor(r12(3)*boxinv+0.5_pr),pr)
+            r23(1)=rx(atm2)-rx(atm3)
+            r23(2)=ry(atm2)-ry(atm3)
+            r23(3)=rz(atm2)-rz(atm3)
+            r23(1)=r23(1)-box*real(floor(r23(1)*boxinv+0.5_pr),pr)
+            r23(2)=r23(2)-box*real(floor(r23(2)*boxinv+0.5_pr),pr)
+            r23(3)=r23(3)-box*real(floor(r23(3)*boxinv+0.5_pr),pr)
+            r34(1)=rx(atm3)-rx(atm4)
+            r34(2)=ry(atm3)-ry(atm4)
+            r34(3)=rz(atm3)-rz(atm4)
+            r34(1)=r34(1)-box*real(floor(r34(1)*boxinv+0.5_pr),pr)
+            r34(2)=r34(2)-box*real(floor(r34(2)*boxinv+0.5_pr),pr)
+            r34(3)=r34(3)-box*real(floor(r34(3)*boxinv+0.5_pr),pr)
+            r13=r12+r23
+            r24=r23+r34
+
+            mvec=CROSS_PRODUCT(r23,r34)
+            msq=mvec(1)**2+mvec(2)**2+mvec(3)**2
+            TP=dot_product(r12,mvec)/msq
+            nvec=TP*mvec
+            dsq=(dot_product(r12,mvec))**2/msq
+
+            force1=2._pr*nvec
+            force2=-2._pr*TP*CROSS_PRODUCT(r13-nvec,r34)
+            force3=2._pr*TP*CROSS_PRODUCT(r12-nvec,r24)
+            force4=-2._pr*TP*CROSS_PRODUCT(r12-nvec,r23)
+
+            u=(K2*dsq+K4*dsq*dsq)
+            fij=-K2-2._pr*K4*dsq
+
+            if(local(1))then
+              ax(atm1)=ax(atm1)+fij*force1(1)*MassInv(type1)
+              ay(atm1)=ay(atm1)+fij*force1(2)*MassInv(type1)
+              az(atm1)=az(atm1)+fij*force1(3)*MassInv(type1)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(2))then
+              ax(atm2)=ax(atm2)+fij*force2(1)*MassInv(type2)
+              ay(atm2)=ay(atm2)+fij*force2(2)*MassInv(type2)
+              az(atm2)=az(atm2)+fij*force2(3)*MassInv(type2)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(3))then
+              ax(atm3)=ax(atm3)+fij*force3(1)*MassInv(type3)
+              ay(atm3)=ay(atm3)+fij*force3(2)*MassInv(type3)
+              az(atm3)=az(atm3)+fij*force3(3)*MassInv(type3)
+              ePot=ePot+u/4._pr
+            end if
+            if(local(4))then
+              ax(atm4)=ax(atm4)+fij*force4(1)*MassInv(type4)
+              ay(atm4)=ay(atm4)+fij*force4(2)*MassInv(type4)
+              az(atm4)=az(atm4)+fij*force4(3)*MassInv(type4)
+              ePot=ePot+u/4._pr
+            end if
+          end do
+        end select
+      end do
+
+    end associate
+  end subroutine compute_forces_improper
+
+end submodule forces
 
