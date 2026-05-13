@@ -1,22 +1,23 @@
-/* Pair force kernel — AVX-512 primary path (16-wide + FMA), SSE/NEON fallback.
+/* Pair force kernel — AVX-512 primary path (16-wide + FMA), NEON 4-wide,
+ * SSE 4-wide fallback.
  *
  * Compile-time paths:
- *   __AVX512F__  : 16-wide AVX-512 inner loop, scalar tail for remainder < 16
- *   __aarch64__  : 4-wide SSE via sse2neon (NEON)
- *   default      : 4-wide SSE
+ *   __AVX512F__  : 16-wide AVX-512 inner loop, SSE 4-wide tail
+ *   __aarch64__  : 4-wide native NEON (Apple Silicon)
+ *   default      : 4-wide SSE (x86 without AVX-512)
  */
 #ifdef __aarch64__
-#  include "sse2neon.h"
+#  include <arm_neon.h>
 #else
 #  include <immintrin.h>
 #endif
 #include <math.h>
 
 /* ============================================================
- * SSE / NEON helpers (4-wide) — used as the 4-wide tail on
- * AVX-512 machines and as the primary path elsewhere.
+ * SSE helpers (4-wide) — x86 only; 4-wide tail on AVX-512 machines
+ * and primary vectorised path on non-AVX-512 x86.
  * ============================================================ */
-
+#ifndef __aarch64__
 /* Fast exp(x): Cephes-style degree-5 Horner, ~4 ULP, x in [-87, 88] */
 static inline __m128 fast_exp_ps(__m128 x)
 {
@@ -51,6 +52,46 @@ static inline __m128 fast_erfc_ps(__m128 x, __m128 exp_neg_x2)
                               _mm_set1_ps( 1.061405429f)))))))));
     return _mm_mul_ps(_mm_mul_ps(poly, t), exp_neg_x2);
 }
+#endif /* !__aarch64__ */
+
+/* ============================================================
+ * NEON helpers (4-wide, FMA) — aarch64 / Apple Silicon
+ * ============================================================ */
+#ifdef __aarch64__
+/* Fast exp(x): same Cephes algorithm, FMA Horner, 4-wide NEON */
+static inline float32x4_t fast_exp_neon(float32x4_t x)
+{
+    const float32x4_t ln2inv = vdupq_n_f32(1.44269504f);
+    const float32x4_t ln2hi  = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2lo  = vdupq_n_f32(-2.12194440e-4f);
+    x = vmaxq_f32(vdupq_n_f32(-87.f), vminq_f32(vdupq_n_f32(88.f), x));
+    float32x4_t n  = vrndnq_f32(vmulq_f32(x, ln2inv));
+    float32x4_t r  = vfmsq_f32(x, n, ln2hi);   /* r = x - n*ln2hi */
+    r              = vfmsq_f32(r, n, ln2lo);    /* r -= n*ln2lo    */
+    float32x4_t p  = vdupq_n_f32(1.f/120.f);
+    p = vfmaq_f32(vdupq_n_f32(1.f/24.f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.f/6.f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),     p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.f),      p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.f),      p, r);
+    int32x4_t ni = vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127));
+    return vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ni, 23)));
+}
+
+/* erfc(x) for x >= 0, A&S 7.1.28, max error 1.5e-7 */
+static inline float32x4_t fast_erfc_neon(float32x4_t x, float32x4_t exp_neg_x2)
+{
+    float32x4_t denom = vfmaq_f32(vdupq_n_f32(1.f), vdupq_n_f32(0.3275911f), x);
+    float32x4_t t = vrecpeq_f32(denom);
+    t = vmulq_f32(t, vrecpsq_f32(t, denom));   /* one NR step */
+    float32x4_t poly = vdupq_n_f32( 1.061405429f);
+    poly = vfmaq_f32(vdupq_n_f32(-1.453152027f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32( 1.421413741f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32(-0.284496736f), poly, t);
+    poly = vfmaq_f32(vdupq_n_f32( 0.254829592f), poly, t);
+    return vmulq_f32(vmulq_f32(poly, t), exp_neg_x2);
+}
+#endif /* __aarch64__ */
 
 /* ============================================================
  * AVX-512 helpers (16-wide, FMA)
@@ -148,11 +189,16 @@ void forces_lj_avx_(
     const __m512i N_v512       = _mm512_set1_epi32(N);
 #endif
 
-    /* SSE scalars */
+#ifdef __aarch64__
+    const float32x4_t rcutsq_v   = vdupq_n_f32(rcutsq);
+    const float32x4_t alpha_v    = vdupq_n_f32(alpha);
+    const float32x4_t two_absp_v = vdupq_n_f32(two_absp);
+#else
     const __m128 rcutsq_v   = _mm_set1_ps(rcutsq);
     const __m128 alpha_v    = _mm_set1_ps(alpha);
     const __m128 two_absp_v = _mm_set1_ps(two_absp);
     const __m128 zero_v     = _mm_setzero_ps();
+#endif
 
     for (int atm1_0 = 0; atm1_0 < N; atm1_0++) {
 
@@ -300,9 +346,112 @@ void forces_lj_avx_(
 #endif /* __AVX512F__ */
 
         /* ================================================================
-         * SSE 4-wide loop: handles the 4-to-15 element tail on AVX-512
-         * machines, and is the primary vectorized path elsewhere.
+         * NEON 4-wide loop (aarch64 / Apple Silicon)
          * ================================================================ */
+#ifdef __aarch64__
+        {
+        float32x4_t fx1_acc = vdupq_n_f32(0.f);
+        float32x4_t fy1_acc = vdupq_n_f32(0.f);
+        float32x4_t fz1_acc = vdupq_n_f32(0.f);
+        const float32x4_t rx1_v      = vdupq_n_f32(rx1);
+        const float32x4_t ry1_v      = vdupq_n_f32(ry1);
+        const float32x4_t rz1_v      = vdupq_n_f32(rz1);
+        const float32x4_t massinv1_v = vdupq_n_f32(massinv1);
+
+        for (; k <= tot - 4; k += 4) {
+            int a0 = neigh[k]-1, a1 = neigh[k+1]-1, a2 = neigh[k+2]-1, a3 = neigh[k+3]-1;
+            int t0 = AtomType[AtomId[a0]-1]-1, t1 = AtomType[AtomId[a1]-1]-1;
+            int t2 = AtomType[AtomId[a2]-1]-1, t3 = AtomType[AtomId[a3]-1]-1;
+
+            float eps_a[4]  = { eps_table[t0*ntype+type1_0],  eps_table[t1*ntype+type1_0],
+                                 eps_table[t2*ntype+type1_0],  eps_table[t3*ntype+type1_0] };
+            float sig_a[4]  = { sigmasq_table[t0*ntype+type1_0], sigmasq_table[t1*ntype+type1_0],
+                                 sigmasq_table[t2*ntype+type1_0], sigmasq_table[t3*ntype+type1_0] };
+            float q1q2_a[4] = { q1q2_table[t0*ntype+type1_0], q1q2_table[t1*ntype+type1_0],
+                                 q1q2_table[t2*ntype+type1_0], q1q2_table[t3*ntype+type1_0] };
+            float32x4_t eps_v  = vld1q_f32(eps_a);
+            float32x4_t sig_v  = vld1q_f32(sig_a);
+            float32x4_t q1q2_v = vld1q_f32(q1q2_a);
+
+            float rx_a[4] = {rx[a0],rx[a1],rx[a2],rx[a3]};
+            float ry_a[4] = {ry[a0],ry[a1],ry[a2],ry[a3]};
+            float rz_a[4] = {rz[a0],rz[a1],rz[a2],rz[a3]};
+            float32x4_t rx2_v = vld1q_f32(rx_a);
+            float32x4_t ry2_v = vld1q_f32(ry_a);
+            float32x4_t rz2_v = vld1q_f32(rz_a);
+
+            float32x4_t dx = vsubq_f32(rx1_v, rx2_v);
+            float32x4_t dy = vsubq_f32(ry1_v, ry2_v);
+            float32x4_t dz = vsubq_f32(rz1_v, rz2_v);
+            float32x4_t rijsq = vfmaq_f32(vfmaq_f32(vmulq_f32(dx,dx), dy,dy), dz,dz);
+
+            uint32x4_t mask = vcltq_f32(rijsq, rcutsq_v);
+            if (vmaxvq_u32(mask) == 0) continue;
+
+            float32x4_t rsqrt = vrsqrteq_f32(rijsq);
+            rsqrt = vmulq_f32(rsqrt, vrsqrtsq_f32(vmulq_f32(rijsq, rsqrt), rsqrt));
+            float32x4_t r_v = vmulq_f32(rijsq, rsqrt);
+
+            float32x4_t sr2  = vmulq_f32(sig_v, vmulq_f32(rsqrt, rsqrt));
+            float32x4_t sr6  = vmulq_f32(sr2, vmulq_f32(sr2, sr2));
+            float32x4_t sr12 = vmulq_f32(sr6, sr6);
+
+            float32x4_t ar        = vmulq_f32(alpha_v, r_v);
+            float32x4_t exp_neg   = fast_exp_neon(vnegq_f32(vmulq_f32(ar, ar)));
+            float32x4_t erfc_ar   = fast_erfc_neon(ar, exp_neg);
+            float32x4_t erfc_kr   = vmulq_f32(erfc_ar, rsqrt);
+            float32x4_t atmvirial = vfmaq_f32(erfc_kr, two_absp_v, exp_neg);
+
+            float32x4_t eps4  = vmulq_f32(vdupq_n_f32(4.f),  eps_v);
+            float32x4_t eps24 = vmulq_f32(vdupq_n_f32(24.f), eps_v);
+            float32x4_t uij_raw = vfmaq_f32(vmulq_f32(q1q2_v, erfc_kr),
+                                             eps4, vsubq_f32(sr12, sr6));
+            float32x4_t uij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(uij_raw)));
+
+            float32x4_t fij_n = vfmaq_f32(vmulq_f32(q1q2_v, atmvirial),
+                                            eps24, vsubq_f32(vaddq_f32(sr12,sr12), sr6));
+            float32x4_t fij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(
+                                  vmulq_f32(fij_n, vmulq_f32(rsqrt, rsqrt)))));
+
+            float32x4_t fx = vmulq_f32(fij, dx);
+            float32x4_t fy = vmulq_f32(fij, dy);
+            float32x4_t fz = vmulq_f32(fij, dz);
+
+            fx1_acc = vfmaq_f32(fx1_acc, fx, massinv1_v);
+            fy1_acc = vfmaq_f32(fy1_acc, fy, massinv1_v);
+            fz1_acc = vfmaq_f32(fz1_acc, fz, massinv1_v);
+
+            float uij_a4[4], fx_a4[4], fy_a4[4], fz_a4[4];
+            vst1q_f32(uij_a4, uij); vst1q_f32(fx_a4, fx);
+            vst1q_f32(fy_a4, fy);   vst1q_f32(fz_a4, fz);
+            const int   atm2_a4[4] = {a0, a1, a2, a3};
+            const float mi2_a4[4]  = { massinv_arr[t0], massinv_arr[t1],
+                                        massinv_arr[t2], massinv_arr[t3] };
+            for (int lane = 0; lane < 4; lane++) {
+                int a = atm2_a4[lane];
+                if (a < N) {
+                    epot_loc += (double)uij_a4[lane];
+                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
+                } else {
+                    epot_loc += 0.5 * (double)uij_a4[lane];
+                }
+            }
+        }
+        fx1 += (double)vaddvq_f32(fx1_acc);
+        fy1 += (double)vaddvq_f32(fy1_acc);
+        fz1 += (double)vaddvq_f32(fz1_acc);
+        } /* NEON block */
+#endif /* __aarch64__ */
+
+        /* ================================================================
+         * SSE 4-wide loop: handles the 4-to-15 element tail on AVX-512
+         * machines, and is the primary vectorized path on non-AVX-512 x86.
+         * ================================================================ */
+#ifndef __aarch64__
         {
         __m128 rx1_v = _mm_set1_ps(rx1);
         __m128 ry1_v = _mm_set1_ps(ry1);
@@ -403,6 +552,7 @@ void forces_lj_avx_(
             }
         }
         } /* SSE block */
+#endif /* !__aarch64__ */
 
         /* ================================================================
          * Scalar tail
@@ -501,12 +651,20 @@ void forces_lj_mdf_avx_(
     const __m512  inv_dr_v512   = _mm512_set1_ps(inv_delta_r);
 #endif
 
+#ifdef __aarch64__
+    const float32x4_t rcutsq_v   = vdupq_n_f32(rcutsq);
+    const float32x4_t alpha_v    = vdupq_n_f32(alpha);
+    const float32x4_t two_absp_v = vdupq_n_f32(two_absp);
+    const float32x4_t r_mdf_v    = vdupq_n_f32(r_mdf);
+    const float32x4_t inv_dr_v   = vdupq_n_f32(inv_delta_r);
+#else
     const __m128 rcutsq_v    = _mm_set1_ps(rcutsq);
     const __m128 alpha_v     = _mm_set1_ps(alpha);
     const __m128 two_absp_v  = _mm_set1_ps(two_absp);
     const __m128 zero_v      = _mm_setzero_ps();
     const __m128 r_mdf_v128  = _mm_set1_ps(r_mdf);
     const __m128 inv_dr_v128 = _mm_set1_ps(inv_delta_r);
+#endif
 
     for (int atm1_0 = 0; atm1_0 < N; atm1_0++) {
 
@@ -614,7 +772,7 @@ void forces_lj_mdf_avx_(
                                _mm512_mul_ps(r_v, _mm512_mul_ps(u_lj, inv_dr_v512)),
                                dfdx_v,
                                _mm512_mul_ps(lj_pl, fx_v));
-            __m512 uij   = _mm512_maskz_add_ps(mask,
+            __m512 uij   = _mm512_maskz_mov_ps(mask,
                                _mm512_fmadd_ps(u_lj, fx_v,
                                    _mm512_mul_ps(q1q2_v, erfc_kr)));
             __m512 fij_n = _mm512_fmadd_ps(q1q2_v, atmvirial, f_lj);
@@ -658,7 +816,123 @@ void forces_lj_mdf_avx_(
         } /* AVX-512 block */
 #endif /* __AVX512F__ */
 
+        /* NEON 4-wide (aarch64) */
+#ifdef __aarch64__
+        {
+        float32x4_t fx1_acc = vdupq_n_f32(0.f);
+        float32x4_t fy1_acc = vdupq_n_f32(0.f);
+        float32x4_t fz1_acc = vdupq_n_f32(0.f);
+        const float32x4_t rx1_v      = vdupq_n_f32(rx1);
+        const float32x4_t ry1_v      = vdupq_n_f32(ry1);
+        const float32x4_t rz1_v      = vdupq_n_f32(rz1);
+        const float32x4_t massinv1_v = vdupq_n_f32(massinv1);
+
+        for (; k <= tot - 4; k += 4) {
+            int a0 = neigh[k]-1, a1 = neigh[k+1]-1, a2 = neigh[k+2]-1, a3 = neigh[k+3]-1;
+            int t0 = AtomType[AtomId[a0]-1]-1, t1 = AtomType[AtomId[a1]-1]-1;
+            int t2 = AtomType[AtomId[a2]-1]-1, t3 = AtomType[AtomId[a3]-1]-1;
+
+            float eps_a[4]  = { eps_table[t0*ntype+type1_0],  eps_table[t1*ntype+type1_0],
+                                 eps_table[t2*ntype+type1_0],  eps_table[t3*ntype+type1_0] };
+            float sig_a[4]  = { sigmasq_table[t0*ntype+type1_0], sigmasq_table[t1*ntype+type1_0],
+                                 sigmasq_table[t2*ntype+type1_0], sigmasq_table[t3*ntype+type1_0] };
+            float q1q2_a[4] = { q1q2_table[t0*ntype+type1_0], q1q2_table[t1*ntype+type1_0],
+                                 q1q2_table[t2*ntype+type1_0], q1q2_table[t3*ntype+type1_0] };
+            float32x4_t eps_v  = vld1q_f32(eps_a);
+            float32x4_t sig_v  = vld1q_f32(sig_a);
+            float32x4_t q1q2_v = vld1q_f32(q1q2_a);
+
+            float rx_a[4]={rx[a0],rx[a1],rx[a2],rx[a3]};
+            float ry_a[4]={ry[a0],ry[a1],ry[a2],ry[a3]};
+            float rz_a[4]={rz[a0],rz[a1],rz[a2],rz[a3]};
+            float32x4_t rx2_v=vld1q_f32(rx_a), ry2_v=vld1q_f32(ry_a), rz2_v=vld1q_f32(rz_a);
+
+            float32x4_t dx = vsubq_f32(rx1_v, rx2_v);
+            float32x4_t dy = vsubq_f32(ry1_v, ry2_v);
+            float32x4_t dz = vsubq_f32(rz1_v, rz2_v);
+            float32x4_t rijsq = vfmaq_f32(vfmaq_f32(vmulq_f32(dx,dx), dy,dy), dz,dz);
+
+            uint32x4_t mask = vcltq_f32(rijsq, rcutsq_v);
+            if (vmaxvq_u32(mask) == 0) continue;
+
+            float32x4_t rsqrt = vrsqrteq_f32(rijsq);
+            rsqrt = vmulq_f32(rsqrt, vrsqrtsq_f32(vmulq_f32(rijsq, rsqrt), rsqrt));
+            float32x4_t r_v = vmulq_f32(rijsq, rsqrt);
+
+            float32x4_t sr2  = vmulq_f32(sig_v, vmulq_f32(rsqrt, rsqrt));
+            float32x4_t sr6  = vmulq_f32(sr2, vmulq_f32(sr2, sr2));
+            float32x4_t sr12 = vmulq_f32(sr6, sr6);
+
+            float32x4_t ar        = vmulq_f32(alpha_v, r_v);
+            float32x4_t exp_neg   = fast_exp_neon(vnegq_f32(vmulq_f32(ar, ar)));
+            float32x4_t erfc_ar   = fast_erfc_neon(ar, exp_neg);
+            float32x4_t erfc_kr   = vmulq_f32(erfc_ar, rsqrt);
+            float32x4_t atmvirial = vfmaq_f32(erfc_kr, two_absp_v, exp_neg);
+
+            /* MDF taper */
+            float32x4_t x_v    = vmaxq_f32(vdupq_n_f32(0.f),
+                                     vminq_f32(vdupq_n_f32(1.f),
+                                     vmulq_f32(vsubq_f32(r_v, r_mdf_v), inv_dr_v)));
+            uint32x4_t mdf_mask = vcgtq_f32(r_v, r_mdf_v);
+            float32x4_t one_m_x = vsubq_f32(vdupq_n_f32(1.f), x_v);
+            float32x4_t omx3    = vmulq_f32(vmulq_f32(one_m_x, one_m_x), one_m_x);
+            float32x4_t poly    = vfmaq_f32(vfmaq_f32(vdupq_n_f32(1.f),
+                                                        vdupq_n_f32(3.f), x_v),
+                                             vdupq_n_f32(6.f), vmulq_f32(x_v, x_v));
+            float32x4_t fx_t    = vbslq_f32(mdf_mask, vmulq_f32(omx3, poly), vdupq_n_f32(1.f));
+            float32x4_t x_omx   = vmulq_f32(x_v, one_m_x);
+            float32x4_t dfdx_t  = vbslq_f32(mdf_mask,
+                                      vmulq_f32(vdupq_n_f32(30.f), vmulq_f32(x_omx, x_omx)),
+                                      vdupq_n_f32(0.f));
+
+            float32x4_t eps4  = vmulq_f32(vdupq_n_f32(4.f),  eps_v);
+            float32x4_t eps24 = vmulq_f32(vdupq_n_f32(24.f), eps_v);
+            float32x4_t u_lj  = vmulq_f32(eps4,  vsubq_f32(sr12, sr6));
+            float32x4_t lj_pl = vmulq_f32(eps24, vsubq_f32(vaddq_f32(sr12,sr12), sr6));
+            float32x4_t f_lj  = vfmaq_f32(vmulq_f32(lj_pl, fx_t),
+                                            vmulq_f32(r_v, vmulq_f32(u_lj, inv_dr_v)),
+                                            dfdx_t);
+            float32x4_t uij_raw = vfmaq_f32(vmulq_f32(q1q2_v, erfc_kr), u_lj, fx_t);
+            float32x4_t uij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(uij_raw)));
+            float32x4_t fij_n = vfmaq_f32(f_lj, q1q2_v, atmvirial);
+            float32x4_t fij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(
+                                  vmulq_f32(fij_n, vmulq_f32(rsqrt, rsqrt)))));
+
+            float32x4_t fx = vmulq_f32(fij, dx);
+            float32x4_t fy = vmulq_f32(fij, dy);
+            float32x4_t fz = vmulq_f32(fij, dz);
+            fx1_acc = vfmaq_f32(fx1_acc, fx, massinv1_v);
+            fy1_acc = vfmaq_f32(fy1_acc, fy, massinv1_v);
+            fz1_acc = vfmaq_f32(fz1_acc, fz, massinv1_v);
+
+            float uij_a4[4], fx_a4[4], fy_a4[4], fz_a4[4];
+            vst1q_f32(uij_a4, uij); vst1q_f32(fx_a4, fx);
+            vst1q_f32(fy_a4, fy);   vst1q_f32(fz_a4, fz);
+            const int   atm2_a4[4] = {a0, a1, a2, a3};
+            const float mi2_a4[4]  = { massinv_arr[t0], massinv_arr[t1],
+                                        massinv_arr[t2], massinv_arr[t3] };
+            for (int lane = 0; lane < 4; lane++) {
+                int a = atm2_a4[lane];
+                if (a < N) {
+                    epot_loc += (double)uij_a4[lane];
+                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
+                } else {
+                    epot_loc += 0.5 * (double)uij_a4[lane];
+                }
+            }
+        }
+        fx1 += (double)vaddvq_f32(fx1_acc);
+        fy1 += (double)vaddvq_f32(fy1_acc);
+        fz1 += (double)vaddvq_f32(fz1_acc);
+        } /* NEON block */
+#endif /* __aarch64__ */
+
         /* SSE 4-wide tail */
+#ifndef __aarch64__
         {
         __m128 rx1_v = _mm_set1_ps(rx1);
         __m128 ry1_v = _mm_set1_ps(ry1);
@@ -776,6 +1050,7 @@ void forces_lj_mdf_avx_(
             }
         }
         } /* SSE block */
+#endif /* !__aarch64__ */
 
         /* Scalar tail */
         for (; k < tot; k++) {
@@ -873,10 +1148,16 @@ void forces_buck_avx_(
     const __m512i N_v512        = _mm512_set1_epi32(N);
 #endif
 
+#ifdef __aarch64__
+    const float32x4_t rcutsq_v   = vdupq_n_f32(rcutsq);
+    const float32x4_t alpha_v    = vdupq_n_f32(alpha);
+    const float32x4_t two_absp_v = vdupq_n_f32(two_absp);
+#else
     const __m128 rcutsq_v   = _mm_set1_ps(rcutsq);
     const __m128 alpha_v    = _mm_set1_ps(alpha);
     const __m128 two_absp_v = _mm_set1_ps(two_absp);
     const __m128 zero_v     = _mm_setzero_ps();
+#endif
 
     for (int atm1_0 = 0; atm1_0 < N; atm1_0++) {
 
@@ -1014,7 +1295,112 @@ void forces_buck_avx_(
         } /* AVX-512 block */
 #endif /* __AVX512F__ */
 
+        /* NEON 4-wide (aarch64) */
+#ifdef __aarch64__
+        {
+        float32x4_t fx1_acc = vdupq_n_f32(0.f);
+        float32x4_t fy1_acc = vdupq_n_f32(0.f);
+        float32x4_t fz1_acc = vdupq_n_f32(0.f);
+        const float32x4_t rx1_v      = vdupq_n_f32(rx1);
+        const float32x4_t ry1_v      = vdupq_n_f32(ry1);
+        const float32x4_t rz1_v      = vdupq_n_f32(rz1);
+        const float32x4_t massinv1_v = vdupq_n_f32(massinv1);
+
+        for (; k <= tot - 4; k += 4) {
+            int a0 = neigh[k]-1, a1 = neigh[k+1]-1, a2 = neigh[k+2]-1, a3 = neigh[k+3]-1;
+            int t0 = AtomType[AtomId[a0]-1]-1, t1 = AtomType[AtomId[a1]-1]-1;
+            int t2 = AtomType[AtomId[a2]-1]-1, t3 = AtomType[AtomId[a3]-1]-1;
+
+            float A_a[4]    = { A_table[t0*ntype+type1_0],   A_table[t1*ntype+type1_0],
+                                 A_table[t2*ntype+type1_0],   A_table[t3*ntype+type1_0] };
+            float rho_a[4]  = { rho_table[t0*ntype+type1_0], rho_table[t1*ntype+type1_0],
+                                 rho_table[t2*ntype+type1_0], rho_table[t3*ntype+type1_0] };
+            float C_a[4]    = { C_table[t0*ntype+type1_0],   C_table[t1*ntype+type1_0],
+                                 C_table[t2*ntype+type1_0],   C_table[t3*ntype+type1_0] };
+            float q1q2_a[4] = { q1q2_table[t0*ntype+type1_0], q1q2_table[t1*ntype+type1_0],
+                                 q1q2_table[t2*ntype+type1_0], q1q2_table[t3*ntype+type1_0] };
+            float32x4_t A_v    = vld1q_f32(A_a);
+            float32x4_t rho_v  = vld1q_f32(rho_a);
+            float32x4_t C_v    = vld1q_f32(C_a);
+            float32x4_t q1q2_v = vld1q_f32(q1q2_a);
+
+            float rx_a[4]={rx[a0],rx[a1],rx[a2],rx[a3]};
+            float ry_a[4]={ry[a0],ry[a1],ry[a2],ry[a3]};
+            float rz_a[4]={rz[a0],rz[a1],rz[a2],rz[a3]};
+            float32x4_t rx2_v=vld1q_f32(rx_a), ry2_v=vld1q_f32(ry_a), rz2_v=vld1q_f32(rz_a);
+
+            float32x4_t dx = vsubq_f32(rx1_v, rx2_v);
+            float32x4_t dy = vsubq_f32(ry1_v, ry2_v);
+            float32x4_t dz = vsubq_f32(rz1_v, rz2_v);
+            float32x4_t rijsq = vfmaq_f32(vfmaq_f32(vmulq_f32(dx,dx), dy,dy), dz,dz);
+
+            uint32x4_t mask = vcltq_f32(rijsq, rcutsq_v);
+            if (vmaxvq_u32(mask) == 0) continue;
+
+            float32x4_t rsqrt = vrsqrteq_f32(rijsq);
+            rsqrt = vmulq_f32(rsqrt, vrsqrtsq_f32(vmulq_f32(rijsq, rsqrt), rsqrt));
+            float32x4_t r_v = vmulq_f32(rijsq, rsqrt);
+
+            float32x4_t rsq2    = vmulq_f32(rsqrt, rsqrt);
+            float32x4_t sr6     = vmulq_f32(vmulq_f32(rsq2, rsq2), rsq2);
+            float32x4_t rho_safe = vmaxq_f32(rho_v, vdupq_n_f32(1e-6f));
+            float32x4_t exp_rep  = fast_exp_neon(vdivq_f32(vnegq_f32(r_v), rho_safe));
+
+            float32x4_t ar        = vmulq_f32(alpha_v, r_v);
+            float32x4_t exp_neg   = fast_exp_neon(vnegq_f32(vmulq_f32(ar, ar)));
+            float32x4_t erfc_ar   = fast_erfc_neon(ar, exp_neg);
+            float32x4_t erfc_kr   = vmulq_f32(erfc_ar, rsqrt);
+            float32x4_t atmvirial = vfmaq_f32(erfc_kr, two_absp_v, exp_neg);
+
+            float32x4_t u_rep    = vmulq_f32(A_v, exp_rep);
+            float32x4_t u_att    = vmulq_f32(C_v, sr6);
+            float32x4_t u_buck   = vsubq_f32(u_rep, u_att);
+            float32x4_t r_ov_rho = vdivq_f32(r_v, rho_safe);
+            float32x4_t f_buck_n = vfmsq_f32(vmulq_f32(u_rep, r_ov_rho),
+                                              vdupq_n_f32(6.f), u_att);
+
+            float32x4_t uij_raw = vfmaq_f32(vmulq_f32(q1q2_v, erfc_kr),
+                                             u_buck, vdupq_n_f32(1.f));
+            float32x4_t uij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(uij_raw)));
+            float32x4_t fij_n = vfmaq_f32(f_buck_n, q1q2_v, atmvirial);
+            float32x4_t fij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(
+                                  vmulq_f32(fij_n, vmulq_f32(rsqrt, rsqrt)))));
+
+            float32x4_t fx = vmulq_f32(fij, dx);
+            float32x4_t fy = vmulq_f32(fij, dy);
+            float32x4_t fz = vmulq_f32(fij, dz);
+            fx1_acc = vfmaq_f32(fx1_acc, fx, massinv1_v);
+            fy1_acc = vfmaq_f32(fy1_acc, fy, massinv1_v);
+            fz1_acc = vfmaq_f32(fz1_acc, fz, massinv1_v);
+
+            float uij_a4[4], fx_a4[4], fy_a4[4], fz_a4[4];
+            vst1q_f32(uij_a4, uij); vst1q_f32(fx_a4, fx);
+            vst1q_f32(fy_a4, fy);   vst1q_f32(fz_a4, fz);
+            const int   atm2_a4[4] = {a0, a1, a2, a3};
+            const float mi2_a4[4]  = { massinv_arr[t0], massinv_arr[t1],
+                                        massinv_arr[t2], massinv_arr[t3] };
+            for (int lane = 0; lane < 4; lane++) {
+                int a = atm2_a4[lane];
+                if (a < N) {
+                    epot_loc += (double)uij_a4[lane];
+                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
+                } else {
+                    epot_loc += 0.5 * (double)uij_a4[lane];
+                }
+            }
+        }
+        fx1 += (double)vaddvq_f32(fx1_acc);
+        fy1 += (double)vaddvq_f32(fy1_acc);
+        fz1 += (double)vaddvq_f32(fz1_acc);
+        } /* NEON block */
+#endif /* __aarch64__ */
+
         /* SSE 4-wide tail */
+#ifndef __aarch64__
         {
         __m128 rx1_v = _mm_set1_ps(rx1);
         __m128 ry1_v = _mm_set1_ps(ry1);
@@ -1128,6 +1514,7 @@ void forces_buck_avx_(
             }
         }
         } /* SSE block */
+#endif /* !__aarch64__ */
 
         /* Scalar tail */
         for (; k < tot; k++) {
@@ -1222,12 +1609,20 @@ void forces_buck_mdf_avx_(
     const __m512  inv_dr_v512   = _mm512_set1_ps(inv_delta_r);
 #endif
 
+#ifdef __aarch64__
+    const float32x4_t rcutsq_v   = vdupq_n_f32(rcutsq);
+    const float32x4_t alpha_v    = vdupq_n_f32(alpha);
+    const float32x4_t two_absp_v = vdupq_n_f32(two_absp);
+    const float32x4_t r_mdf_v    = vdupq_n_f32(r_mdf);
+    const float32x4_t inv_dr_v   = vdupq_n_f32(inv_delta_r);
+#else
     const __m128 rcutsq_v    = _mm_set1_ps(rcutsq);
     const __m128 alpha_v     = _mm_set1_ps(alpha);
     const __m128 two_absp_v  = _mm_set1_ps(two_absp);
     const __m128 zero_v      = _mm_setzero_ps();
     const __m128 r_mdf_v128  = _mm_set1_ps(r_mdf);
     const __m128 inv_dr_v128 = _mm_set1_ps(inv_delta_r);
+#endif
 
     for (int atm1_0 = 0; atm1_0 < N; atm1_0++) {
 
@@ -1345,7 +1740,7 @@ void forces_buck_mdf_avx_(
                                 dfdx_v,
                                 _mm512_mul_ps(f_buck_n, fx_v));
 
-            __m512 uij   = _mm512_maskz_add_ps(mask,
+            __m512 uij   = _mm512_maskz_mov_ps(mask,
                                _mm512_fmadd_ps(u_buck, fx_v,
                                    _mm512_mul_ps(q1q2_v, erfc_kr)));
             __m512 fij_n = _mm512_fmadd_ps(q1q2_v, atmvirial, f_buck);
@@ -1389,7 +1784,130 @@ void forces_buck_mdf_avx_(
         } /* AVX-512 block */
 #endif /* __AVX512F__ */
 
+        /* NEON 4-wide (aarch64) */
+#ifdef __aarch64__
+        {
+        float32x4_t fx1_acc = vdupq_n_f32(0.f);
+        float32x4_t fy1_acc = vdupq_n_f32(0.f);
+        float32x4_t fz1_acc = vdupq_n_f32(0.f);
+        const float32x4_t rx1_v      = vdupq_n_f32(rx1);
+        const float32x4_t ry1_v      = vdupq_n_f32(ry1);
+        const float32x4_t rz1_v      = vdupq_n_f32(rz1);
+        const float32x4_t massinv1_v = vdupq_n_f32(massinv1);
+
+        for (; k <= tot - 4; k += 4) {
+            int a0 = neigh[k]-1, a1 = neigh[k+1]-1, a2 = neigh[k+2]-1, a3 = neigh[k+3]-1;
+            int t0 = AtomType[AtomId[a0]-1]-1, t1 = AtomType[AtomId[a1]-1]-1;
+            int t2 = AtomType[AtomId[a2]-1]-1, t3 = AtomType[AtomId[a3]-1]-1;
+
+            float A_a[4]    = { A_table[t0*ntype+type1_0],   A_table[t1*ntype+type1_0],
+                                 A_table[t2*ntype+type1_0],   A_table[t3*ntype+type1_0] };
+            float rho_a[4]  = { rho_table[t0*ntype+type1_0], rho_table[t1*ntype+type1_0],
+                                 rho_table[t2*ntype+type1_0], rho_table[t3*ntype+type1_0] };
+            float C_a[4]    = { C_table[t0*ntype+type1_0],   C_table[t1*ntype+type1_0],
+                                 C_table[t2*ntype+type1_0],   C_table[t3*ntype+type1_0] };
+            float q1q2_a[4] = { q1q2_table[t0*ntype+type1_0], q1q2_table[t1*ntype+type1_0],
+                                 q1q2_table[t2*ntype+type1_0], q1q2_table[t3*ntype+type1_0] };
+            float32x4_t A_v    = vld1q_f32(A_a);
+            float32x4_t rho_v  = vld1q_f32(rho_a);
+            float32x4_t C_v    = vld1q_f32(C_a);
+            float32x4_t q1q2_v = vld1q_f32(q1q2_a);
+
+            float rx_a[4]={rx[a0],rx[a1],rx[a2],rx[a3]};
+            float ry_a[4]={ry[a0],ry[a1],ry[a2],ry[a3]};
+            float rz_a[4]={rz[a0],rz[a1],rz[a2],rz[a3]};
+            float32x4_t rx2_v=vld1q_f32(rx_a), ry2_v=vld1q_f32(ry_a), rz2_v=vld1q_f32(rz_a);
+
+            float32x4_t dx = vsubq_f32(rx1_v, rx2_v);
+            float32x4_t dy = vsubq_f32(ry1_v, ry2_v);
+            float32x4_t dz = vsubq_f32(rz1_v, rz2_v);
+            float32x4_t rijsq = vfmaq_f32(vfmaq_f32(vmulq_f32(dx,dx), dy,dy), dz,dz);
+
+            uint32x4_t mask = vcltq_f32(rijsq, rcutsq_v);
+            if (vmaxvq_u32(mask) == 0) continue;
+
+            float32x4_t rsqrt = vrsqrteq_f32(rijsq);
+            rsqrt = vmulq_f32(rsqrt, vrsqrtsq_f32(vmulq_f32(rijsq, rsqrt), rsqrt));
+            float32x4_t r_v = vmulq_f32(rijsq, rsqrt);
+
+            float32x4_t rsq2     = vmulq_f32(rsqrt, rsqrt);
+            float32x4_t sr6      = vmulq_f32(vmulq_f32(rsq2, rsq2), rsq2);
+            float32x4_t rho_safe = vmaxq_f32(rho_v, vdupq_n_f32(1e-6f));
+            float32x4_t exp_rep  = fast_exp_neon(vdivq_f32(vnegq_f32(r_v), rho_safe));
+
+            float32x4_t ar        = vmulq_f32(alpha_v, r_v);
+            float32x4_t exp_neg   = fast_exp_neon(vnegq_f32(vmulq_f32(ar, ar)));
+            float32x4_t erfc_ar   = fast_erfc_neon(ar, exp_neg);
+            float32x4_t erfc_kr   = vmulq_f32(erfc_ar, rsqrt);
+            float32x4_t atmvirial = vfmaq_f32(erfc_kr, two_absp_v, exp_neg);
+
+            /* MDF taper */
+            float32x4_t x_v    = vmaxq_f32(vdupq_n_f32(0.f),
+                                     vminq_f32(vdupq_n_f32(1.f),
+                                     vmulq_f32(vsubq_f32(r_v, r_mdf_v), inv_dr_v)));
+            uint32x4_t mdf_mask = vcgtq_f32(r_v, r_mdf_v);
+            float32x4_t one_m_x = vsubq_f32(vdupq_n_f32(1.f), x_v);
+            float32x4_t omx3    = vmulq_f32(vmulq_f32(one_m_x, one_m_x), one_m_x);
+            float32x4_t poly    = vfmaq_f32(vfmaq_f32(vdupq_n_f32(1.f),
+                                                        vdupq_n_f32(3.f), x_v),
+                                             vdupq_n_f32(6.f), vmulq_f32(x_v, x_v));
+            float32x4_t fx_t    = vbslq_f32(mdf_mask, vmulq_f32(omx3, poly), vdupq_n_f32(1.f));
+            float32x4_t x_omx   = vmulq_f32(x_v, one_m_x);
+            float32x4_t dfdx_t  = vbslq_f32(mdf_mask,
+                                      vmulq_f32(vdupq_n_f32(30.f), vmulq_f32(x_omx, x_omx)),
+                                      vdupq_n_f32(0.f));
+
+            float32x4_t u_rep    = vmulq_f32(A_v, exp_rep);
+            float32x4_t u_att    = vmulq_f32(C_v, sr6);
+            float32x4_t u_buck   = vsubq_f32(u_rep, u_att);
+            float32x4_t r_ov_rho = vdivq_f32(r_v, rho_safe);
+            float32x4_t f_buck_n = vfmsq_f32(vmulq_f32(u_rep, r_ov_rho),
+                                              vdupq_n_f32(6.f), u_att);
+            float32x4_t f_buck   = vfmaq_f32(vmulq_f32(f_buck_n, fx_t),
+                                              vmulq_f32(r_v, vmulq_f32(u_buck, inv_dr_v)),
+                                              dfdx_t);
+
+            float32x4_t uij_raw = vfmaq_f32(vmulq_f32(q1q2_v, erfc_kr), u_buck, fx_t);
+            float32x4_t uij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(uij_raw)));
+            float32x4_t fij_n = vfmaq_f32(f_buck, q1q2_v, atmvirial);
+            float32x4_t fij = vreinterpretq_f32_u32(
+                                  vandq_u32(mask, vreinterpretq_u32_f32(
+                                  vmulq_f32(fij_n, vmulq_f32(rsqrt, rsqrt)))));
+
+            float32x4_t fx = vmulq_f32(fij, dx);
+            float32x4_t fy = vmulq_f32(fij, dy);
+            float32x4_t fz = vmulq_f32(fij, dz);
+            fx1_acc = vfmaq_f32(fx1_acc, fx, massinv1_v);
+            fy1_acc = vfmaq_f32(fy1_acc, fy, massinv1_v);
+            fz1_acc = vfmaq_f32(fz1_acc, fz, massinv1_v);
+
+            float uij_a4[4], fx_a4[4], fy_a4[4], fz_a4[4];
+            vst1q_f32(uij_a4, uij); vst1q_f32(fx_a4, fx);
+            vst1q_f32(fy_a4, fy);   vst1q_f32(fz_a4, fz);
+            const int   atm2_a4[4] = {a0, a1, a2, a3};
+            const float mi2_a4[4]  = { massinv_arr[t0], massinv_arr[t1],
+                                        massinv_arr[t2], massinv_arr[t3] };
+            for (int lane = 0; lane < 4; lane++) {
+                int a = atm2_a4[lane];
+                if (a < N) {
+                    epot_loc += (double)uij_a4[lane];
+                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
+                } else {
+                    epot_loc += 0.5 * (double)uij_a4[lane];
+                }
+            }
+        }
+        fx1 += (double)vaddvq_f32(fx1_acc);
+        fy1 += (double)vaddvq_f32(fy1_acc);
+        fz1 += (double)vaddvq_f32(fz1_acc);
+        } /* NEON block */
+#endif /* __aarch64__ */
+
         /* SSE 4-wide tail */
+#ifndef __aarch64__
         {
         __m128 rx1_v = _mm_set1_ps(rx1);
         __m128 ry1_v = _mm_set1_ps(ry1);
@@ -1522,6 +2040,7 @@ void forces_buck_mdf_avx_(
             }
         }
         } /* SSE block */
+#endif /* !__aarch64__ */
 
         /* Scalar tail */
         for (; k < tot; k++) {

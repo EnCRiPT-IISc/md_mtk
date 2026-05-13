@@ -55,7 +55,7 @@ Both defined in `consts.f90`.
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
 | `integrate.f90` | Submodule: RESPA velocity-Verlet NVE integrator (`nve_run`) |
 | `forces.f90` | Submodule: SPME4, pair dispatch, bond, angle, dihedral, improper |
-| `forces_avx.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, SSE/NEON fallback via `sse2neon.h`) |
+| `forces_avx.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, native NEON 4-wide on aarch64, SSE 4-wide on x86) |
 | `mpi_domain.f90` | Submodule: 3D Cartesian domain decomp; ghost exchange and migration |
 | `neigh_list.f90` | Submodule: cell-list neighbor builder with skin criterion |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
@@ -95,7 +95,12 @@ Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
 | `forces_buck_avx_` | `buck` | `A`, `rho`, `C`, `q1q2` |
 | `forces_buck_mdf_avx_` | `buck/mdf` | `A`, `rho`, `C`, `q1q2` + `r_mdf`, `rcut` |
 
-All kernels share the same loop structure: AVX-512 16-wide → SSE 4-wide → scalar tail. Outer loop over local atoms; inner loop over neighbors. Local–local pairs: full energy, Newton's 3rd law applied to both atoms. Local–ghost pairs: half energy, force on local atom only. Kernels accumulate into Fortran-zeroed `ax/ay/az/ePot` arrays — they do not reset them on entry.
+All kernels share the same loop structure:
+- **x86 AVX-512**: 16-wide AVX-512 inner loop → SSE 4-wide tail → scalar tail
+- **aarch64 (Apple Silicon)**: native NEON 4-wide inner loop (`<arm_neon.h>`, FMA) → scalar tail; uses `fast_exp_neon` / `fast_erfc_neon` instead of `sse2neon.h`
+- **x86 non-AVX-512**: SSE 4-wide → scalar tail
+
+Outer loop over local atoms; inner loop over neighbors. Local–local pairs: full energy, Newton's 3rd law applied to both atoms. Local–ghost pairs: half energy, force on local atom only. Kernels accumulate into Fortran-zeroed `ax/ay/az/ePot` arrays — they do not reset them on entry.
 
 The MDF taper applies a smooth polynomial to zero the potential between `r_mdf` and `rcut`:
 `fx = (1-x)³(1+3x+6x²)`, `x = (r-r_mdf)/(rcut-r_mdf)`, applied to both U and F.
