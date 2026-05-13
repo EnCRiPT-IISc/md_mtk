@@ -1,39 +1,45 @@
 module forcefield
   use json_module, only: json_file, json_core, json_value
-  use consts, only: pr, dp, AVOGADRO_NUMBER, UNIT_ENERGY, K_COULOMB, PI, lstrlen
+  use consts, only: pr, dp, AVOGADRO_NUMBER, UNIT_ENERGY, K_COULOMB, PI, lstrlen, strlen
   use utils, only: InputFileError
   implicit none
-  private
+  public
+  save
 
   character(len=:), dimension(:), allocatable :: Name
   real(pr), dimension(:), allocatable :: Mass, Charge, MassInv
 
   !============================================================================================================
-  !** Forcefield 
-  type :: PotentialModelInfo
-    character(len=:), allocatable  :: style
-    integer                        :: number
-    real(pr), dimension(10)        :: arg=0._pr
-    integer, dimension(5)          :: iarg=0._pr
-  end type PotentialModelInfo
-  !============================================================================================================
-  
   !** non bonded interaction
   integer :: NumberOfAtomTypes
-  type(PotentialModelInfo), dimension(:,:), allocatable :: PairPotential
+  ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf
+  integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4
 
+  type :: pair_potential_object
+    character(len=strlen), dimension(:,:), allocatable :: pair_style
+    integer,  dimension(:,:), allocatable :: pair_type_idx
+    !** lj
+    real(pr), dimension(:,:), allocatable :: epsilon, sigmasq
+    !** buck
+    real(pr), dimension(:,:), allocatable :: A, rho, C
+    !** charge
+    real(pr), dimension(:,:), allocatable :: q1q2
+  end type pair_potential_object
+  type(pair_potential_object) :: PairPotential
+
+  !============================================================================================================
   !** bonded interaction
-  type :: BondedInteractions
-    type(PotentialModelInfo) :: Potential
-    integer :: Total=0
-    integer, dimension(:,:), allocatable :: AtomNumber
-  end type BondedInteractions
-  type(BondedInteractions), dimension(:), allocatable :: Bond, Angle, Dihedral, Improper
+  type :: bond_potential_object
+    character(len=:), allocatable  :: style
+    real(pr), dimension(10)        :: arg=0._pr
+    integer, dimension(5)          :: iarg=0._pr
+  end type bond_potential_object
+  type(bond_potential_object), dimension(:), allocatable :: BondPotential, AnglePotential, DihedralPotential, ImproperPotential
 
-  public :: Name, Mass, Charge, MassInv
-  public :: PairPotential, Bond, Angle, Dihedral, Improper
-  public :: ReadForcefield
+  !============================================================================================================
 
+  private :: pair_potential_object, bond_potential_object
+  private :: ReadPairPotential, ReadBondPotential, ReadAnglePotential, ReadDihedralPotential, ReadImproperPotential
 contains
 
   !=============================================================================================================
@@ -47,8 +53,9 @@ contains
     character(len=lstrlen) :: tag
     character(len=:), allocatable :: string
     integer :: i, n_entries, ntypes
-    integer, dimension(:), allocatable :: pair
-    integer :: atm
+    integer, dimension(2) :: pair
+    character(len=5), allocatable :: pair_name(:)
+    integer :: atype, atm
 
     call json%initialize(case_sensitive_keys=.false.)
     call json%load_file(trim(forcefield_file))
@@ -58,13 +65,28 @@ contains
     tag="Atom type"
     call jCore%get(p0,tag,p1,is_found)
     if(.not. is_found)call InputFileError(tag,forcefield_file)
-    call jCore%info(p1,n_children=NumberOfAtomTypes)
-    allocate(character(len=10) :: Name(NumberOfAtomTypes))
-    allocate(Mass(NumberOfAtomTypes), &
-             MassInv(NumberOfAtomTypes), &
-             Charge(NumberOfAtomTypes), &
-             PairPotential(NumberOfAtomTypes,NumberOfAtomTypes))
-    do atm=1,NumberOfAtomTypes
+    call jCore%info(p1,n_children=ntypes)
+    NumberOfAtomTypes=ntypes
+    allocate(character(len=10) :: Name(ntypes))
+    allocate(Mass(ntypes), MassInv(ntypes), Charge(ntypes))
+
+    allocate(PairPotential%pair_style(ntypes,ntypes))
+    allocate(PairPotential%pair_type_idx(ntypes,ntypes))
+    PairPotential%pair_type_idx=0
+    !** lj
+    allocate(PairPotential%sigmasq(ntypes,ntypes), PairPotential%epsilon(ntypes,ntypes))
+    PairPotential%sigmasq=0._pr
+    PairPotential%epsilon=0._pr
+    !** buck
+    allocate(PairPotential%A(ntypes,ntypes), PairPotential%rho(ntypes,ntypes), PairPotential%C(ntypes,ntypes))
+    PairPotential%A=0._pr
+    PairPotential%rho=1._pr
+    PairPotential%C=0._pr
+    !** charge
+    allocate(PairPotential%q1q2(ntypes,ntypes))
+    PairPotential%q1q2=0._pr
+
+    do atm=1,ntypes
       call jCore%get_child(p1,atm,p2)
 
       tag="Name"
@@ -90,29 +112,27 @@ contains
       call jCore%get_child(p1,i,p2)
 
       tag='Pair'
-      call jCore%get(p2,tag,pair,is_found)
+      call jCore%get(p2,tag,pair_name,is_found)
       if(.not. is_found)call InputFileError(tag,forcefield_file)
-
-      call ReadPairPotential(jCore,p2,PairPotential(pair(1),pair(2)),pair)
-
-      PairPotential(pair(2),pair(1))%style=PairPotential(pair(1),pair(2))%style
-      PairPotential(pair(2),pair(1))%number=PairPotential(pair(1),pair(2))%number
-      PairPotential(pair(2),pair(1))%arg=PairPotential(pair(1),pair(2))%arg
-      PairPotential(pair(2),pair(1))%iarg=PairPotential(pair(1),pair(2))%iarg
+      do atype=1,NumberOfAtomTypes
+        if(Name(atype)==pair_name(1))pair(1)=atype
+        if(Name(atype)==pair_name(2))pair(2)=atype
+      end do
+      call ReadPairPotential(jCore,p2,pair)
     end do
 
     tag="Bond potential"
     call jCore%get(p0,tag,p1,is_found)
     if(is_found)then
       call jCore%info(p1,n_children=ntypes)
-      allocate(Bond(ntypes))
+      allocate(BondPotential(ntypes))
       do i=1,ntypes
         call jCore%get_child(p1,i,p2)
 
         tag='bond_style'
-        call jCore%get(p2,tag,Bond(i)%Potential%style,is_found)
+        call jCore%get(p2,tag,BondPotential(i)%style,is_found)
         if(.not. is_found)call InputFileError(tag,forcefield_file)
-        call ReadBondPotential(jCore,p2,Bond(i)%Potential)
+        call ReadBondPotential(jCore,p2,BondPotential(i))
       end do
     end if
 
@@ -120,31 +140,29 @@ contains
     call jCore%get(p0,tag,p1,is_found)
     if(is_found)then
       call jCore%info(p1,n_children=ntypes)
-      allocate(Angle(ntypes))
+      allocate(AnglePotential(ntypes))
       do i=1,ntypes
         call jCore%get_child(p1,i,p2)
 
         tag='angle_style'
-        call jCore%get(p2,tag,Angle(i)%Potential%style,is_found)
+        call jCore%get(p2,tag,AnglePotential(i)%style,is_found)
         if(.not. is_found)call InputFileError(tag,forcefield_file)
-        call ReadAnglePotential(jCore,p2,Angle(i)%Potential)
+        call ReadAnglePotential(jCore,p2,AnglePotential(i))
       end do
     end if
-
-    call json%destroy()
 
     tag="Dihedral potential"
     call jCore%get(p0,tag,p1,is_found)
     if(is_found)then
       call jCore%info(p1,n_children=ntypes)
-      allocate(Dihedral(ntypes))
+      allocate(DihedralPotential(ntypes))
       do i=1,ntypes
         call jCore%get_child(p1,i,p2)
 
         tag='dihedral_style'
-        call jCore%get(p2,tag,Dihedral(i)%Potential%style,is_found)
+        call jCore%get(p2,tag,DihedralPotential(i)%style,is_found)
         if(.not. is_found)call InputFileError(tag,forcefield_file)
-        call ReadDihedralPotential(jCore,p2,Dihedral(i)%Potential)
+        call ReadDihedralPotential(jCore,p2,DihedralPotential(i))
       end do
     end if
 
@@ -152,39 +170,68 @@ contains
     call jCore%get(p0,tag,p1,is_found)
     if(is_found)then
       call jCore%info(p1,n_children=ntypes)
-      allocate(Improper(ntypes))
+      allocate(ImproperPotential(ntypes))
       do i=1,ntypes
         call jCore%get_child(p1,i,p2)
 
         tag='improper_style'
-        call jCore%get(p2,tag,Improper(i)%Potential%style,is_found)
+        call jCore%get(p2,tag,ImproperPotential(i)%style,is_found)
         if(.not. is_found)call InputFileError(tag,forcefield_file)
-        call ReadImproperPotential(jCore,p2,Improper(i)%Potential)
+        call ReadImproperPotential(jCore,p2,ImproperPotential(i))
       end do
     end if
-
 
     call json%destroy()
 
   end subroutine ReadForcefield
 
   !=============================================================================
-  subroutine ReadPairPotential(jCore,p,PairPotential,pair)
+  subroutine ReadPairPotential(jCore,p,pair)
     type(json_core), intent(inout)           :: jCore
     type(json_value), pointer                :: p
-    type(PotentialModelInfo), intent(inout)  :: PairPotential
     integer, dimension(2), intent(in)        :: pair
 
     logical :: is_found
     real(Kind=pr)   :: sigma,epsilon
     real(Kind=pr)   :: A, rho, C
+    character(len=:), allocatable :: string
 
-    call jCore%get(p,"sigma",sigma,is_found)
-    call jCore%get(p,"epsilon",epsilon,is_found)
-    PairPotential%arg(1)=sigma
-    PairPotential%arg(2)=(epsilon*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
-    PairPotential%arg(3)=sigma**2
-    PairPotential%arg(4)=K_COULOMB*Charge(pair(1))*Charge(pair(2))
+    call jCore%get(p,"pair_style",string,is_found)
+    PairPotential%pair_style(pair(1),pair(2))=trim(string)
+    PairPotential%pair_style(pair(2),pair(1))=trim(string)
+    select case(trim(PairPotential%pair_style(pair(1),pair(2))))
+    case ('lj','lj/mdf')
+      call jCore%get(p,"sigma",sigma,is_found)
+      call jCore%get(p,"epsilon",epsilon,is_found)
+      PairPotential%sigmasq(pair(1),pair(2))=sigma**2
+      PairPotential%sigmasq(pair(2),pair(1))=sigma**2
+      PairPotential%epsilon(pair(1),pair(2))=(epsilon*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%epsilon(pair(2),pair(1))=(epsilon*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+    case ('buck','buck/mdf')
+      call jCore%get(p,"A",A,is_found)
+      call jCore%get(p,"rho",rho,is_found)
+      call jCore%get(p,"C",C,is_found)
+      PairPotential%A(pair(1),pair(2))=(A*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%A(pair(2),pair(1))=(A*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%rho(pair(1),pair(2))=rho
+      PairPotential%rho(pair(2),pair(1))=rho
+      PairPotential%C(pair(1),pair(2))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%C(pair(2),pair(1))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+    end select
+    !** integer type code for fast dispatch in nlist_create
+    select case(trim(PairPotential%pair_style(pair(1),pair(2))))
+    case ('lj');       PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_LJ
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_LJ
+    case ('lj/mdf');   PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_LJ_MDF
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_LJ_MDF
+    case ('buck');     PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_BUCK
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK
+    case ('buck/mdf'); PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_BUCK_MDF
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK_MDF
+    end select
+    !** coul
+    PairPotential%q1q2(pair(1),pair(2))=K_COULOMB*Charge(pair(1))*Charge(pair(2))
+    PairPotential%q1q2(pair(2),pair(1))=K_COULOMB*Charge(pair(1))*Charge(pair(2))
 
   end subroutine ReadPairPotential
 
@@ -192,7 +239,7 @@ contains
   subroutine ReadBondPotential(jCore,p,BondPotential)
     type(json_core), intent(inout) :: jCore
     type(json_value), pointer :: p
-    type(PotentialModelInfo), intent(inout) :: BondPotential
+    type(bond_potential_object), intent(inout) :: BondPotential
 
     logical :: is_found
 
@@ -214,7 +261,7 @@ contains
   subroutine ReadAnglePotential(jCore,p,AnglePotential)
     type(json_core), intent(inout) :: jCore
     type(json_value), pointer :: p
-    type(PotentialModelInfo), intent(inout) :: AnglePotential
+    type(bond_potential_object), intent(inout) :: AnglePotential
 
     logical :: is_found
 
@@ -243,7 +290,7 @@ contains
   subroutine ReadDihedralPotential(jCore,p,DihedralPotential)
     type(json_core), intent(inout) :: jCore
     type(json_value), pointer :: p
-    type(PotentialModelInfo), intent(inout) :: DihedralPotential
+    type(bond_potential_object), intent(inout) :: DihedralPotential
 
     logical :: is_found
 
@@ -265,7 +312,7 @@ contains
   subroutine ReadImproperPotential(jCore,p,ImproperPotential)
     type(json_core), intent(inout) :: jCore
     type(json_value), pointer :: p
-    type(PotentialModelInfo), intent(inout) :: ImproperPotential
+    type(bond_potential_object), intent(inout) :: ImproperPotential
 
     logical :: is_found
 
