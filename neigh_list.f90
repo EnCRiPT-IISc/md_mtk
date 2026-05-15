@@ -1,7 +1,7 @@
 submodule(mtk_class) neigh_list
   use mpi
   use consts, only: PI
-  use forcefield, only: PairPotential
+  use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_SW2, PAIR_MW
   implicit none
 
 contains
@@ -62,6 +62,18 @@ contains
         nlist%Total_coul=0
         nlist%list_coul=0
       end if
+      !** sw2
+      if(any(PairPotential%pair_style == 'sw2'))then
+        allocate(nlist%Total_sw2(local_n), nlist%list_sw2(max_buf,local_n))
+        nlist%Total_sw2=0
+        nlist%list_sw2=0
+      end if
+      !** mw
+      if(any(PairPotential%pair_style == 'mw'))then
+        allocate(nlist%Total_mw(local_n), nlist%list_mw(max_buf,local_n))
+        nlist%Total_mw=0
+        nlist%list_mw=0
+      end if
 
       allocate(nlist%dx(local_n), nlist%dy(local_n), nlist%dz(local_n))
       nlist%dx=nlist%neigh_skin
@@ -75,17 +87,16 @@ contains
   end subroutine nlist_init
 
   module subroutine nlist_create(nlist,mtk)
-    use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL
     class(neighbor_list), intent(inout) :: nlist
     type(mtk_object), intent(inout) :: mtk
 
     integer :: i, ix, iy, iz
     integer :: inx, iny, inz
     integer :: atm, atm1, atm2
-    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul
+    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
     real(pr) :: rxij, ryij, rzij, rijsq
     integer :: type1, type2
-    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul
+    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul, has_sw2, has_mw
 
     !** compute style flags once — never change at runtime
     has_lj      = any(PairPotential%pair_style == 'lj')
@@ -93,6 +104,8 @@ contains
     has_buck     = any(PairPotential%pair_style == 'buck')
     has_buck_mdf = any(PairPotential%pair_style == 'buck/mdf')
     has_coul     = any(PairPotential%pair_style == 'coul')
+    has_sw2      = any(PairPotential%pair_style == 'sw2')
+    has_mw       = any(PairPotential%pair_style == 'mw')
 
     associate( &
       cell         => nlist%cell,         ncells       => nlist%ncells,       &
@@ -128,13 +141,15 @@ contains
       if(has_buck)    nlist%list_buck=0
       if(has_buck_mdf)nlist%list_buck_mdf=0
       if(has_coul)    nlist%list_coul=0
+      if(has_sw2)     nlist%list_sw2=0
+      if(has_mw)      nlist%list_mw=0
       do atm1=1,nlocal
         inx=max(0,min(floor((rx(atm1)+boxh)/cell),ncells-1))
         iny=max(0,min(floor((ry(atm1)+boxh)/cell),ncells-1))
         inz=max(0,min(floor((rz(atm1)+boxh)/cell),ncells-1))
         type1=AtomType(AtomId(atm1))   !** hoist: constant for entire inner loop
 
-        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0
+        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_mw=0;
         do iz=inz-2,inz+2
           do iy=iny-2,iny+2
             do ix=inx-2,inx+2
@@ -164,6 +179,12 @@ contains
                   case (PAIR_COUL)
                     k_coul=k_coul+1
                     nlist%list_coul(k_coul,atm1)=atm2
+                  case (PAIR_SW2)
+                    k_sw2=k_sw2+1
+                    nlist%list_sw2(k_sw2,atm1)=atm2
+                  case (PAIR_MW)
+                    k_mw=k_mw+1
+                    nlist%list_mw(k_mw,atm1)=atm2
                   end select
                 end if
               end do
@@ -175,6 +196,8 @@ contains
         if(has_buck)    nlist%Total_buck(atm1)=k_buck
         if(has_buck_mdf)nlist%Total_buck_mdf(atm1)=k_buck_mdf
         if(has_coul)    nlist%Total_coul(atm1)=k_coul
+        if(has_sw2)     nlist%Total_sw2(atm1)=k_sw2
+        if(has_mw)      nlist%Total_mw(atm1)=k_mw
         dx(atm1)=0._pr
         dy(atm1)=0._pr
         dz(atm1)=0._pr

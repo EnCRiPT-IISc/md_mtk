@@ -605,6 +605,153 @@ contains
   end subroutine forces_buck_mdf
 
   !=============================================================================================
+  subroutine forces_sw2(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: rx12, ry12, rz12, r12sq, r12
+    real(pr) :: rx32, ry32, rz32, r32sq, r32
+    real(pr) :: sr2, sr4, exp_rs, costheta
+    real(pr) :: u12, f12, u123, f123, f32
+    real(pr) :: force1x, force1y, force1z, force3x, force3y, force3z
+
+    integer :: type1,type2
+    integer :: atm1, atm2
+    integer :: k
+    real(pr), parameter :: A=7.049556277_pr,B=0.6022245584_pr,C=4._pr*A*B
+    real(pr) :: epsilon,sigma,rcut,sigmasq
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
+      ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm1=1,nlocal
+        type1=AtomType(AtomId(atm1))
+
+        do k=1,nlist%Total_sw2(atm1)
+          atm2=nlist%list_sw2(k,atm1)
+          rx12=rx(atm1)-rx(atm2)
+          ry12=ry(atm1)-ry(atm2)
+          rz12=rz(atm1)-rz(atm2)
+          r12sq=rx12**2+ry12**2+rz12**2
+          r12=sqrt(r12sq)
+          type2=AtomType(AtomId(atm2))
+          epsilon=PairPotential%epsilon(type1,type2)
+          sigmasq=PairPotential%sigmasq(type1,type2)
+          sigma=sqrt(sigmasq)
+          rcut=1.8_pr*sigma
+          if(r12 >= rcut) cycle
+          !** compute ij pair
+          sr2=sigmasq/r12sq
+          sr4=sr2*sr2
+          exp_rs=exp(sigma/(r12-rcut))
+          u12=A*epsilon*(B*sr4-1._pr)*exp_rs
+          f12=(C*epsilon*sr4*exp_rs+u12*(r12*sigma)/(r12-rcut)**2)/r12sq
+          ePot=ePot+u12/2._pr
+          ax(atm1)=ax(atm1)+f12*rx12*MassInv(type1)
+          ay(atm1)=ay(atm1)+f12*ry12*MassInv(type1)
+          az(atm1)=az(atm1)+f12*rz12*MassInv(type1)
+          if(atm2 <= nlocal)then
+            ax(atm2)=ax(atm2)-f12*rx12*MassInv(type2)
+            ay(atm2)=ay(atm2)-f12*ry12*MassInv(type2)
+            az(atm2)=az(atm2)-f12*rz12*MassInv(type2)
+            ePot=ePot+u12/2._pr
+          end if
+        end do
+      end do
+    end associate
+
+  end subroutine forces_sw2
+
+  !=============================================================================================
+  subroutine forces_mw(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    real(pr) :: rx12, ry12, rz12, r12sq, r12
+    real(pr) :: rx32, ry32, rz32, r32sq, r32
+    real(pr) :: sr2, sr4, exp_rs, costheta
+    real(pr) :: u12, f12, u123, f123, f32
+    real(pr) :: force1x, force1y, force1z, force3x, force3y, force3z
+
+    integer :: atype
+    integer :: atm1, atm2, atm3
+    integer :: k,l
+    real(pr), parameter :: A=7.049556277_pr,B=0.6022245584_pr,C=4._pr*A*B
+    real(pr), parameter :: epsilon=(6.189_pr*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY,sigma=2.3925_pr
+    real(pr), parameter :: lambda=23.15_pr,gamma=1.2_pr,costheta0=-1._pr/3._pr
+    real(pr), parameter :: rcut=1.8_pr*sigma,sigmasq=sigma**2
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
+      ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      do atm2=1,nlocal
+        atype=AtomType(AtomId(atm2))
+
+        do k=1,nlist%Total_mw(atm2)
+          atm1=nlist%list_mw(k,atm2)
+          rx12=rx(atm1)-rx(atm2)
+          ry12=ry(atm1)-ry(atm2)
+          rz12=rz(atm1)-rz(atm2)
+          r12sq=rx12**2+ry12**2+rz12**2
+          r12=sqrt(r12sq)
+          if(r12 >= rcut) cycle
+          !** compute ij pair
+          sr2=sigmasq/r12sq
+          sr4=sr2*sr2
+          exp_rs=exp(sigma/(r12-rcut))
+          u12=A*epsilon*(B*sr4-1._pr)*exp_rs
+          f12=(C*epsilon*sr4*exp_rs+u12*(r12*sigma)/(r12-rcut)**2)/r12sq
+          ePot=ePot+u12/2._pr
+          ax(atm2)=ax(atm2)-f12*rx12*MassInv(atype)
+          ay(atm2)=ay(atm2)-f12*ry12*MassInv(atype)
+          az(atm2)=az(atm2)-f12*rz12*MassInv(atype)
+          if(atm1 <= nlocal)then
+            ax(atm1)=ax(atm1)+f12*rx12*MassInv(atype)
+            ay(atm1)=ay(atm1)+f12*ry12*MassInv(atype)
+            az(atm1)=az(atm1)+f12*rz12*MassInv(atype)
+            ePot=ePot+u12/2._pr
+          end if
+
+          !** compute ijk triplet
+          do l=k+1,nlist%Total_mw(atm2)
+            atm3=nlist%list_mw(l,atm2)
+            rx32=rx(atm3)-rx(atm2)
+            ry32=ry(atm3)-ry(atm2)
+            rz32=rz(atm3)-rz(atm2)
+            r32sq=rx32**2+ry32**2+rz32**2
+            r32=sqrt(r32sq)
+            if(r32 >= rcut) cycle
+            costheta=(rx12*rx32+ry12*ry32+rz12*rz32)/(r12*r32)
+            u123=lambda*epsilon*(costheta-costheta0)**2*exp(gamma*sigma/(r12-rcut))*exp(gamma*sigma/(r32-rcut))
+            f123=2._pr*u123/(costheta-costheta0)
+            f12=u123*gamma*sigma/(r12-rcut)**2
+            f32=u123*gamma*sigma/(r32-rcut)**2
+            force1x=f123*(rx32/(r12*r32)-costheta*rx12/r12sq)-f12*rx12/r12
+            force1y=f123*(ry32/(r12*r32)-costheta*ry12/r12sq)-f12*ry12/r12
+            force1z=f123*(rz32/(r12*r32)-costheta*rz12/r12sq)-f12*rz12/r12
+            force3x=f123*(rx12/(r12*r32)-costheta*rx32/r32sq)-f32*rx32/r32
+            force3y=f123*(ry12/(r12*r32)-costheta*ry32/r32sq)-f32*ry32/r32
+            force3z=f123*(rz12/(r12*r32)-costheta*rz32/r32sq)-f32*rz32/r32
+            ePot=ePot+u123
+            ax(atm2)=ax(atm2)+(force1x+force3x)*MassInv(atype)
+            ay(atm2)=ay(atm2)+(force1y+force3y)*MassInv(atype)
+            az(atm2)=az(atm2)+(force1z+force3z)*MassInv(atype)
+            if(atm1 <= nlocal)then
+              ax(atm1)=ax(atm1)-force1x*MassInv(atype)
+              ay(atm1)=ay(atm1)-force1y*MassInv(atype)
+              az(atm1)=az(atm1)-force1z*MassInv(atype)
+            end if
+            if(atm3 <= nlocal)then
+              ax(atm3)=ax(atm3)-force3x*MassInv(atype)
+              ay(atm3)=ay(atm3)-force3y*MassInv(atype)
+              az(atm3)=az(atm3)-force3z*MassInv(atype)
+            end if
+          end do
+        end do
+      end do
+    end associate
+
+  end subroutine forces_mw
+
+  !=============================================================================================
   module subroutine compute_forces_pair(mtk)
     class(mtk_object), intent(inout) :: mtk
 
@@ -624,7 +771,6 @@ contains
         call forces_lj_avx(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, ax, ay, az, ePot, &
           AtomType, AtomId, nlocal, PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, MassInv, &
           NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
-!!$        call forces_lj(mtk)
       end if
 
       !** lj mdf
@@ -636,7 +782,6 @@ contains
           PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
           mtk%r_mdf, mtk%rcut)
-!!$        call forces_lj_mdf(mtk)
       end if
 
       !** buck
@@ -647,7 +792,6 @@ contains
           AtomType, AtomId, nlocal, &
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
-!!$        call forces_buck(mtk)
       end if
 
       !** buck mdf
@@ -659,7 +803,6 @@ contains
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
           mtk%r_mdf, mtk%rcut)
-!!$        call forces_buck_mdf(mtk)
       end if
 
       !** coul
@@ -670,6 +813,12 @@ contains
           AtomType, AtomId, nlocal, &
           PairPotential%q1q2, MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
+
+      !** sw2
+      if(any(PairPotential%pair_style == 'sw2'))call forces_sw2(mtk)
+
+      !** mw
+      if(any(PairPotential%pair_style == 'mw'))call forces_mw(mtk)
     end associate
   end subroutine compute_forces_pair
 

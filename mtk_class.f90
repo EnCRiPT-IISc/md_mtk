@@ -22,6 +22,8 @@ module mtk_class
     real(dp), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
     real(dp) :: ePot(6), eKin  !** Potential and Kinetic Energy
 
+    character(len=:), allocatable :: config_file
+
     !** box dimensions
     real(pr) :: box, boxinv, boxh
     real(pr) :: vol, density
@@ -31,12 +33,15 @@ module mtk_class
     real(pr) :: r_mdf
     !** neighbor list skin
     real(pr) :: neigh_skin
+    !** kspace
+    logical :: kspace=.true.
 
     real(pr) :: TimeStep
     integer  :: NSteps
   contains
     procedure :: init=>mtk_init
     procedure :: nve_run
+    procedure :: write_config
     procedure :: generate_velocities
     procedure :: scatter_velocities
     procedure :: gather_positions
@@ -83,8 +88,8 @@ module mtk_class
     integer, allocatable :: clist(:,:,:,:), clist_total(:,:,:)
 
     real(pr) :: neigh_skin, rskin, rskinsq
-    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul
-    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul
+    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_mw,Total_sw2
+    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_mw,list_sw2
     real(pr), dimension(:), allocatable :: dx,dy,dz
 
     logical, dimension(:,:), allocatable :: special_bond
@@ -115,6 +120,11 @@ module mtk_class
       real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
       logical, dimension(:,:), intent(out), allocatable :: special_bond
     end subroutine read_config
+
+    module subroutine write_config(mtk, filename)
+      class(mtk_object), intent(inout) :: mtk
+      character(len=*), intent(in), optional :: filename
+    end subroutine write_config
 
     module subroutine nve_run(mtk,n_steps)
       class(mtk_object), intent(inout) :: mtk

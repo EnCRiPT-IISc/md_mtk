@@ -1,0 +1,386 @@
+submodule(mtk_class) initial
+  use, intrinsic :: iso_fortran_env, only: output_unit
+  use mpi
+  use json_module, only: json_file, json_core, json_value
+  use consts, only: lstrlen, UNIT_ENERGY, AVOGADRO_NUMBER
+  use random, only: SetRandomNumberSeed
+  use utils, only: InputFileError
+  use forcefield, only: ReadForcefield, Mass
+  implicit none
+
+contains
+  module subroutine mtk_init(mtk,input_file,MPI_Communicator)
+    class(mtk_object), intent(inout) :: mtk
+    character(len=*), intent(in) :: input_file
+    integer, intent(in) :: MPI_Communicator
+
+    real(pr), dimension(:), allocatable :: rx_g, ry_g, rz_g
+    real(pr), dimension(:), allocatable :: vx_g, vy_g, vz_g
+    real(dp) :: pe(6), ke
+    character(len=:), allocatable :: forcefield_file, config_file
+    integer :: sim_unit, ierr
+
+    !** Read mtk input file
+    call mtk%read_input(input_file,forcefield_file,config_file)
+    mtk%config_file = config_file
+
+    !** Forcefield
+    call ReadForcefield(forcefield_file)
+
+    !** Configuration
+    !** read positions, bonded atoms list and special bond list
+    call mtk%read_config(config_file,rx_g,ry_g,rz_g,nlist%special_bond)
+    call build_bonded_list(config_file,nlist%special_bond)
+
+    !** Set up domain decomposition
+    call setup_mpi_domain(mtk,MPI_Communicator)
+    call distribute_particles(mtk,rx_g,ry_g,rz_g)
+    call ghost_exchange(mtk)
+    call build_atom_index_map(mtk)
+
+    !** Initialize neighbor list (build special_bonds)
+    call nlist%init(mtk)
+
+    !** Initialize Ewald parameters and SPME 
+    call Initialize_spme4(mtk%box,mtk%rcut)
+
+    !** velocities
+    allocate(vx_g(mtk%NumberOfAtoms), vy_g(mtk%NumberOfAtoms), vz_g(mtk%NumberOfAtoms))
+    if(myrank==0)then
+      call mtk%generate_velocities(vx_g,vy_g,vz_g)
+      call mtk%zero_linear_momentum(vx_g,vy_g,vz_g)
+    end if
+    call mtk%scatter_velocities(MPI_Communicator,vx_g,vy_g,vz_g)
+
+    !-----------------------------------------------------------------------------------------------------
+    !** Compute initial energy and forces
+    !-----------------------------------------------------------------------------------------------------
+    !** zero the accelerations
+    mtk%ax=0._dp
+    mtk%ay=0._dp
+    mtk%az=0._dp
+    
+    !** Bonded Forces
+    call mtk%compute_forces_bond
+    call mtk%compute_forces_angle
+    call mtk%compute_forces_dihedral
+    call mtk%compute_forces_improper
+    !** Non-bonded Forces: steric + van der Waals + short_range ewald
+    call mtk%compute_forces_pair
+    !** Non-bonded Forces: long_range ewald using spme
+    if(mtk%kspace)call mtk%compute_forces_spme4
+
+    if(PrintLog)then
+      open(newunit=sim_unit,file='sim.log',action='write')
+      !** Potential Energy
+      call MPI_Allreduce(mtk%ePot(1:5), pe(1:5),5, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+      pe(6)=mtk%ePot(6)
+
+      !** Kinetic Energy
+      call mtk%compute_kinetic_energy
+      call MPI_Allreduce(mtk%eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+
+      if(myrank==0)then
+        write(sim_unit,'(i10,8f12.4)')0,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
+        write(output_unit,'(i10,8f12.4)')0,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
+      end if
+      close(sim_unit)
+    end if
+
+  end subroutine mtk_init
+
+  module subroutine read_input(mtk,input_file,forcefield_file,config_file)
+    class(mtk_object), intent(inout) :: mtk
+    character(len=*), intent(in) :: input_file
+    character(len=:), intent(out), allocatable :: forcefield_file
+    character(len=:), intent(out), allocatable :: config_file
+
+    type(json_file) :: json
+    type(json_core) :: jCore
+    type(json_value), pointer :: p0, p1
+    logical :: is_found
+    character(len=lstrlen) :: tag
+    integer :: i, j, k, iseed
+    call json%initialize(case_sensitive_keys=.false.)
+    call json%load_file(trim(input_file))
+    call json%get_core(jCore)
+    call json%get(p0)
+
+    tag="Forcefield file"
+    call jCore%get(p0,tag,forcefield_file,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Config file"
+    call jCore%get(p0,tag,config_file,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Cutoff distance"
+    call jCore%get(p0,tag,mtk%rcut,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+    mtk%rcutsq=mtk%rcut**2
+
+    tag="MDF distance"
+    call jCore%get(p0,tag,mtk%r_mdf,is_found)
+    if(.not. is_found)mtk%r_mdf=mtk%rcut
+
+    tag="Neighbor list skin"
+    call jCore%get(p0,tag,mtk%neigh_skin,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Timestep"
+    call jCore%get(p0,tag,mtk%TimeStep,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Number of timesteps"
+    call jCore%get(p0,tag,mtk%NSteps,is_found)
+    if(.not. is_found)mtk%NSteps=0
+
+    block
+      integer, dimension(:), allocatable :: loop_factor, level
+
+      tag="respa"
+      call jCore%get(p0,tag,p1,is_found)
+      if(is_found)then
+        tag="loop factors"
+        call jCore%get(p1,tag,loop_factor,is_found)
+        if(.not. is_found)call InputFileError(tag,input_file)
+        respa_steps=product(loop_factor)
+
+        tag="levels"
+        call jCore%get(p1,tag,level,is_found)
+        if(.not. is_found)call InputFileError(tag,input_file)
+        do i=1,6
+          do j=1,level(i)-1
+            respa(i)=respa(i)*loop_factor(j)
+          end do
+        end do
+        respa_factor=real(respa,pr)/real(respa_steps,pr)
+      end if
+    end block
+
+    tag="Temperature"
+    call jCore%get(p0,tag,Temperature,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Print frequency"
+    call jCore%get(p0,tag,PrintFrequency,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+
+    tag="Random number seed"
+    call jCore%get(p0,tag,iseed,is_found)
+    if(.not. is_found)call InputFileError(tag,input_file)
+    call SetRandomNumberSeed(iseed)
+
+    tag="kspace"
+    call jCore%get(p0,tag,mtk%kspace,is_found)
+
+    call json%destroy()
+
+  end subroutine read_input
+
+  !=============================================================================================================
+  module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g,special_bond)
+    class(mtk_object), intent(inout) :: mtk
+    character(len=*), intent(in) :: config_file
+    real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
+    logical, dimension(:,:), intent(out), allocatable :: special_bond
+
+    type(json_file) :: json
+    type(json_core) :: jCore
+    type(json_value), pointer :: p0
+    logical :: is_found
+    character(len=lstrlen) :: tag
+    integer :: i
+
+    real(pr), dimension(:), allocatable :: r_vec 
+    real(pr), dimension(:,:), allocatable :: r_mat
+
+    call json%initialize(case_sensitive_keys=.false.)
+    call json%load_file(trim(config_file))
+    call json%get_core(jCore)
+    call json%get(p0)
+
+    tag="Box length"
+    call jCore%get(p0,tag,mtk%box,is_found)
+    if(.not. is_found)call InputFileError(tag,config_file)
+    mtk%boxinv=1._pr/mtk%box
+    mtk%boxh=0.5_pr*mtk%box
+    mtk%vol=mtk%box**3
+
+    tag="Positions"
+    call jCore%get(p0,tag,r_vec,is_found)
+    if(.not. is_found)call InputFileError(tag,config_file)
+    mtk%NumberOfAtoms=size(r_vec)/4
+    mtk%density=real(mtk%NumberOfAtoms,pr)/mtk%vol
+    r_mat=reshape(r_vec,(/4,mtk%NumberOfAtoms/))
+    !** allocate memory to arrays
+    allocate(mtk%AtomType(mtk%NumberOfAtoms))
+    allocate(mtk%AtomId_g, mtk%local_index, mtk%ghost_index, mold=mtk%AtomType)
+    allocate(rx_g(mtk%NumberOfAtoms), ry_g(mtk%NumberOfAtoms), rz_g(mtk%NumberOfAtoms))
+    allocate(special_bond(mtk%NumberOfAtoms,mtk%NumberOfAtoms))
+
+    do i=1,mtk%NumberOfAtoms
+      mtk%AtomType(i)=nint(r_mat(1,i))
+      mtk%AtomId_g(i)=i
+      rx_g(i)=r_mat(2,i)
+      ry_g(i)=r_mat(3,i)
+      rz_g(i)=r_mat(4,i)
+      rx_g(i)=rx_g(i)-mtk%box*anint(rx_g(i)*mtk%boxinv)
+      ry_g(i)=ry_g(i)-mtk%box*anint(ry_g(i)*mtk%boxinv)
+      rz_g(i)=rz_g(i)-mtk%box*anint(rz_g(i)*mtk%boxinv)
+    end do
+    call json%destroy()
+    
+  end subroutine read_config
+
+  module subroutine write_config(mtk, filename)
+    class(mtk_object), intent(inout) :: mtk
+    character(len=*), intent(in), optional :: filename
+
+    real(pr), dimension(:), allocatable :: rx_g, ry_g, rz_g
+    integer, dimension(:), allocatable :: bonds_v, angles_v, dihedrals_v, impropers_v
+    character(len=:), allocatable :: output_file
+    logical :: has_bonds, has_angles, has_dihedrals, has_impropers, more
+    integer :: i, funit, idx, n
+    type(json_file) :: json
+    type(json_core) :: jCore
+    type(json_value), pointer :: p0
+    logical :: is_found
+    character(len=lstrlen) :: tag
+
+    !** gather positions to rank 0 (collective — all ranks participate)
+    call mtk%gather_positions(CART_COMM, rx_g, ry_g, rz_g)
+
+    if (myrank == 0) then
+      !** determine output filename
+      if (present(filename)) then
+        output_file = filename
+      else
+        idx = index(mtk%config_file, '.json', back=.true.)
+        if (idx > 0) then
+          output_file = mtk%config_file(1:idx-1) // '_final.json'
+        else
+          output_file = trim(mtk%config_file) // '_final.json'
+        end if
+      end if
+
+      !** read bonded sections from original config (unchanged by integrator)
+      call json%initialize(case_sensitive_keys=.false.)
+      call json%load_file(trim(mtk%config_file))
+      call json%get_core(jCore)
+      call json%get(p0)
+
+      tag = 'Bonds'
+      call jCore%get(p0, tag, bonds_v, is_found)
+      has_bonds = is_found .and. allocated(bonds_v)
+
+      tag = 'Angles'
+      call jCore%get(p0, tag, angles_v, is_found)
+      has_angles = is_found .and. allocated(angles_v)
+
+      tag = 'Dihedrals'
+      call jCore%get(p0, tag, dihedrals_v, is_found)
+      has_dihedrals = is_found .and. allocated(dihedrals_v)
+
+      tag = 'Impropers'
+      call jCore%get(p0, tag, impropers_v, is_found)
+      has_impropers = is_found .and. allocated(impropers_v)
+
+      call json%destroy()
+
+      !** write output file
+      open(newunit=funit, file=output_file, action='write')
+      write(funit,'(a)') '{'
+      write(funit,'(a,f16.6,a)') '"Box length"  :           ', mtk%box, ','
+      write(funit,'(a)') '"Positions"   :   ['
+
+      more = has_bonds .or. has_angles .or. has_dihedrals .or. has_impropers
+      do i = 1, mtk%NumberOfAtoms - 1
+        write(funit,'(3x,i2,a,3(f16.6,a))') &
+          mtk%AtomType(i), ',', rx_g(i), ',', ry_g(i), ',', rz_g(i), ','
+      end do
+      n = mtk%NumberOfAtoms
+      if (more) then
+        write(funit,'(3x,i2,a,3(f16.6,a))') &
+          mtk%AtomType(n), ',', rx_g(n), ',', ry_g(n), ',', rz_g(n), '],'
+      else
+        write(funit,'(3x,i2,a,3(f16.6,a))') &
+          mtk%AtomType(n), ',', rx_g(n), ',', ry_g(n), ',', rz_g(n), ']'
+      end if
+
+      !** Bonds (3 integers per entry: type, atom1, atom2)
+      if (has_bonds) then
+        more = has_angles .or. has_dihedrals .or. has_impropers
+        write(funit,'(a)') '"Bonds"   :   ['
+        n = size(bonds_v) / 3
+        do i = 1, n - 1
+          write(funit,'(3x,3(i7,a))') bonds_v(3*i-2), ',', bonds_v(3*i-1), ',', bonds_v(3*i), ','
+        end do
+        if (more) then
+          write(funit,'(3x,3(i7,a))') bonds_v(3*n-2), ',', bonds_v(3*n-1), ',', bonds_v(3*n), '],'
+        else
+          write(funit,'(3x,3(i7,a))') bonds_v(3*n-2), ',', bonds_v(3*n-1), ',', bonds_v(3*n), ']'
+        end if
+      end if
+
+      !** Angles (4 integers per entry: type, atom1, atom2, atom3)
+      if (has_angles) then
+        more = has_dihedrals .or. has_impropers
+        write(funit,'(a)') '"Angles"   :   ['
+        n = size(angles_v) / 4
+        do i = 1, n - 1
+          write(funit,'(3x,4(i7,a))') &
+            angles_v(4*i-3), ',', angles_v(4*i-2), ',', angles_v(4*i-1), ',', angles_v(4*i), ','
+        end do
+        if (more) then
+          write(funit,'(3x,4(i7,a))') &
+            angles_v(4*n-3), ',', angles_v(4*n-2), ',', angles_v(4*n-1), ',', angles_v(4*n), '],'
+        else
+          write(funit,'(3x,4(i7,a))') &
+            angles_v(4*n-3), ',', angles_v(4*n-2), ',', angles_v(4*n-1), ',', angles_v(4*n), ']'
+        end if
+      end if
+
+      !** Dihedrals (5 integers per entry: type, atom1, atom2, atom3, atom4)
+      if (has_dihedrals) then
+        more = has_impropers
+        write(funit,'(a)') '"Dihedrals"   :   ['
+        n = size(dihedrals_v) / 5
+        do i = 1, n - 1
+          write(funit,'(3x,5(i7,a))') &
+            dihedrals_v(5*i-4), ',', dihedrals_v(5*i-3), ',', dihedrals_v(5*i-2), ',', &
+            dihedrals_v(5*i-1), ',', dihedrals_v(5*i), ','
+        end do
+        if (more) then
+          write(funit,'(3x,5(i7,a))') &
+            dihedrals_v(5*n-4), ',', dihedrals_v(5*n-3), ',', dihedrals_v(5*n-2), ',', &
+            dihedrals_v(5*n-1), ',', dihedrals_v(5*n), '],'
+        else
+          write(funit,'(3x,5(i7,a))') &
+            dihedrals_v(5*n-4), ',', dihedrals_v(5*n-3), ',', dihedrals_v(5*n-2), ',', &
+            dihedrals_v(5*n-1), ',', dihedrals_v(5*n), ']'
+        end if
+      end if
+
+      !** Impropers (5 integers per entry: type, atom1, atom2, atom3, atom4)
+      if (has_impropers) then
+        write(funit,'(a)') '"Impropers"   :   ['
+        n = size(impropers_v) / 5
+        do i = 1, n - 1
+          write(funit,'(3x,5(i7,a))') &
+            impropers_v(5*i-4), ',', impropers_v(5*i-3), ',', impropers_v(5*i-2), ',', &
+            impropers_v(5*i-1), ',', impropers_v(5*i), ','
+        end do
+        write(funit,'(3x,5(i7,a))') &
+          impropers_v(5*n-4), ',', impropers_v(5*n-3), ',', impropers_v(5*n-2), ',', &
+          impropers_v(5*n-1), ',', impropers_v(5*n), ']'
+      end if
+
+      write(funit,'(a)') '}'
+      close(funit)
+    end if
+
+    deallocate(rx_g, ry_g, rz_g)
+  end subroutine write_config
+
+end submodule initial

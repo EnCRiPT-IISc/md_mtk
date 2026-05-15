@@ -14,6 +14,7 @@ module forcefield
   integer :: NumberOfAtomTypes
   ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf, 5=coul
   integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4, PAIR_COUL=5
+  integer, parameter :: PAIR_SW2=6, PAIR_MW=7
 
   type :: pair_potential_object
     character(len=strlen), dimension(:,:), allocatable :: pair_style
@@ -200,7 +201,7 @@ contains
     PairPotential%pair_style(pair(1),pair(2))=trim(string)
     PairPotential%pair_style(pair(2),pair(1))=trim(string)
     select case(trim(PairPotential%pair_style(pair(1),pair(2))))
-    case ('lj','lj/mdf')
+    case ('lj','lj/mdf','sw2')
       call jCore%get(p,"sigma",sigma,is_found)
       call jCore%get(p,"epsilon",epsilon,is_found)
       PairPotential%sigmasq(pair(1),pair(2))=sigma**2
@@ -219,6 +220,8 @@ contains
       PairPotential%C(pair(2),pair(1))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
     case ('coul')
       ! pure Coulomb — q1q2 already computed below; no extra parameters
+    case ('mw')
+      ! monoatomic water; parameters hard coded, no extra parameters
     end select
     !** integer type code for fast dispatch in nlist_create
     select case(trim(PairPotential%pair_style(pair(1),pair(2))))
@@ -232,6 +235,10 @@ contains
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK_MDF
     case ('coul');     PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_COUL
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_COUL
+    case ('sw2');      PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_SW2
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_SW2
+    case ('mw');       PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_MW
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_MW
     end select
     !** coul
     PairPotential%q1q2(pair(1),pair(2))=K_COULOMB*Charge(pair(1))*Charge(pair(2))
