@@ -1,16 +1,38 @@
-#OPT_FLAG=-O0 -fbounds-check
-OPT_FLAG=-O3 -march=native -funroll-loops -ftree-vectorize
-F90_FLAG= -ffree-line-length-none -cpp ${OPT_FLAG}
-INCLUDE_FLAG=-I ~/.local/include -I /opt/homebrew/include
-LIB_FLAG=-L ~/.local/lib -ljsonfortran -L /opt/homebrew/lib -lfftw3_omp -lfftw3 -lm \
-         -Wl,-rpath,$(HOME)/.local/lib -Wl,-rpath,/opt/homebrew/lib
-FC=mpifort
-CC=mpicc
-C_FLAG=-O3 -march=native -funroll-loops
+# ── Intel oneAPI / Linux x86-64 ──────────────────────────────────────────────────────
+#OPT_FLAG=-O0 -check bounds
+# OPT_FLAG=-O3 -xHOST -ffast-math -no-prec-div -fp-model=fast -align array64byte -mprefer-vector-width=512 -flto -ftz
+# F90_FLAG= -fpp ${OPT_FLAG} ${EXTRA_F_FLAG}
+# INCLUDE_FLAG=-I ~/.local/include/ifx -I /usr/local/include
+# LIB_FLAG=-L ~/.local/lib -ljsonfortran -L /usr/local/lib -lfftw3_mpi -lfftw3 
+#
+# FC=mpiifx
+# CC=mpiicx
+# C_FLAG=-xHOST
+# C_FLAG=-O3 -xHost -ffast-math -fp-model=fast -mprefer-vector-width=512 -flto -ftz -qopt-prefetch=4 -fimf-use-svml=true ${EXTRA_C_FLAG}
+ 
+# ── Gfortran / Linux x86-64 ────────────────────────────────────────────────────────────
+# OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
+# F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
+# INCLUDE_FLAG = -I ~/.local/include/gfortran -I /usr/local/include
+# LIB_FLAG  = -L ~/.local/lib -ljsonfortran -L /usr/local/lib -lfftw3_mpi -lfftw3
+# FC = mpif90
+# CC = mpicc
+# C_FLAG = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
+
+# ── Apple Silicon / macOS (comment out the Intel block above, uncomment this) ─
+ OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
+ F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
+ INCLUDE_FLAG = -I ~/.local/include -I /opt/homebrew/include
+ LIB_FLAG  = -L ~/.local/lib -ljsonfortran -L /opt/homebrew/lib -lfftw3_mpi -lfftw3 -lm
+ FC = mpifort
+ CC = mpicc
+ C_FLAG = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
+ LIB = libmd_mtk.dylib
+# (also replace -shared with -dynamiclib in the ${LIB} rule below)
 
 OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o
 PROG=simulate
-LIB=libmd_mtk.dylib
+LIB=libmd_mtk.so
 
 .PHONY: all clean
 all: ${PROG} ${LIB}

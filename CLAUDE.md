@@ -30,6 +30,22 @@ diff sim.log benchmark/sim.log
 
 Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger than machine epsilon because the C pair kernels use `fast_exp_ps_512` (~4 ULP) for the Buckingham `exp(-r/rho)` and Ewald terms, which accumulates to ~0.017 kcal/mol across all pairs. Trajectory divergence after step 0 is expected (Lyapunov chaos) — check energy conservation, not trajectory identity.
 
+## MPI scaling (Apple M-series, shared memory, 2000 steps, ~3000 atoms)
+
+| Ranks | Time (s) | Speedup | Efficiency |
+|-------|----------|---------|------------|
+| 1     | 20.85    | 1.00×   | 100%       |
+| 2     | 12.78    | 1.63×   | 81.6%      |
+| 3     | 11.23    | 1.86×   | 61.9%      |
+| 4     | 9.77     | 2.13×   | 53.4%      |
+
+Efficiency drops at 3–4 ranks due to two factors:
+
+1. **Small grain size**: ~750 atoms/rank at 4 ranks; MPI ghost-exchange and neighbor-list overhead becomes a non-trivial fraction of step time.
+2. **`MPI_Allgatherv` for `Qinv_full`**: reconstructing the full Kf³ real-space grid on every rank costs O(Kf³) data movement per step (~880 KB at Kf=38) regardless of nprocs. This is the remaining serial bottleneck in the distributed SPME. Eliminating it would require each rank to fetch only the Qinv values needed by its local atoms (targeted point-to-point or a local-slab overlap scheme).
+
+On a real cluster with network interconnects scaling at this atom count would be worse; both issues above become more acute when communication is not shared-memory.
+
 ## Profiling (macOS)
 
 Run `./simulate` directly (not via `mpirun`) so the PID is unambiguous:
@@ -79,11 +95,19 @@ Both defined in `consts.f90`.
 - Accelerations (`ax/ay/az`) are a `(nlocal, 6)` array — one column per force class.
 
 ### SPME electrostatics (`forces.f90`)
-- 4th-order B-spline charge spreading onto a `Kf×Kf×Kf` grid (Kf ≈ box/1.2, even).
-- Each rank spreads its local atoms; `MPI_Allreduce` assembles the global `Q` grid.
-- Forward FFT → multiply by `PSI` → backward FFT → force interpolation.
-- B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`) — this saved ~26 MB/step of memory traffic and dropped `Forces_spme4` from 25.5% to 5.1% of total runtime.
+- 4th-order B-spline charge spreading onto a `Kf×Kf×Kf` grid (Kf ≈ box/1.0, even).
+- **Distributed slab FFT via FFTW-MPI**: each rank owns `local_n0` contiguous z-planes of the grid.
+  - Each rank spreads local atoms to `Q_full(Kf,Kf,Kf)`.
+  - `MPI_Reduce_scatter` sums all ranks' `Q_full` and distributes z-slabs → `Q_slab(Kf,Kf,local_n0)`.
+  - `fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)` — distributed 3D forward FFT (internal all-to-all).
+  - k-space energy: `fac * sum_kl PSI * |Qinv_slab|^2` accumulated locally, then `MPI_Allreduce`.
+  - PSI multiply: `Qinv_slab = PSI * Qinv_slab`.
+  - `fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)` — distributed backward FFT.
+  - `MPI_Allgatherv` reconstructs full `Qinv_full(Kf,Kf,Kf)` on all ranks for force interpolation.
+- PSI (influence function) computed only for each rank's k-slab in `Initialize_spme4`.
+- B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`).
 - Self-energy and intramolecular corrections accumulated into `ePot_self`, then `MPI_Allreduce`'d once.
+- Key: use `fftw_mpi_execute_dft` (not `fftw_execute_dft`) for MPI plans — the serial new-array execute silently produces zeros on MPI plans.
 
 ### Pair kernels (`forces_avx.c`)
 Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
@@ -116,9 +140,3 @@ step  KE_trans  KE_rot  0  0  ePot_elec  ePot_bond  ePot_angle  ePot_total
 ```
 
 Units: kcal/mol throughout.
-
-## Known issues / deferred work
-
-- **nprocs=2 energy drift**: ~224 kcal/mol drift over 500 steps seen in earlier testing; root cause not resolved.
-- **nprocs=1 intermittent OOB crash** (`neigh_list.f90:129`): cell index exceeded `ncells+1` bound with `-O3`; not reproduced with `-O2`; not yet fixed.
-- `Forces_dihedral` and `Forces_improper` are stubbed out (body commented with `!!$`).

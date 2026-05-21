@@ -1,19 +1,24 @@
 submodule(mtk_class) forces
-  use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int, c_double_complex, c_size_t, c_ptr, c_f_pointer
+  use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int, c_double_complex, c_size_t, c_ptr, c_f_pointer, c_int32_t, c_intptr_t
   use mpi
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, PI, TWOPI, K_COULOMB
   use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
   use utils, only: CROSS_PRODUCT
-  use fftw3_mod, only: fftw_plan_dft_3d, FFTW_FORWARD, FFTW_BACKWARD, FFTW_ESTIMATE, fftw_alloc_complex, fftw_execute_dft
+  use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d, fftw_mpi_plan_dft_3d, &
+                       fftw_mpi_execute_dft, &
+                       FFTW_FORWARD, FFTW_BACKWARD, FFTW_ESTIMATE, fftw_alloc_complex
   implicit none
 
   !** Ewald params
   real(pr) :: alpha, alpha_by_sqrt_pi, two_alpha_by_sqrt_pi
   integer :: Kf
   real(pr), dimension(:,:,:), allocatable :: PSI
-  type(c_ptr) :: Plan_f,Plan_b, pQ, pQinv
-  complex(c_double_complex), dimension(:,:,:), pointer :: Q, Qinv 
+  type(c_ptr) :: Plan_f, Plan_b, pQ, pQinv
+  integer(c_intptr_t) :: local_n0, local_0_start
+  complex(c_double_complex), pointer :: Q_slab(:,:,:), Qinv_slab(:,:,:)
+  complex(c_double_complex), allocatable :: Q_full(:,:,:), Qinv_full(:,:,:)
+  integer, allocatable :: slab_counts(:), slab_displs(:)
 
   interface
     subroutine forces_lj_avx(rx,ry,rz,box,rcutsq, &
@@ -272,56 +277,76 @@ contains
   end subroutine build_bonded_list
 
   !=============================================================================================================================
-  module subroutine Initialize_spme4(box,rcut)
+  module subroutine Initialize_spme4(box, rcut)
     implicit none
-    real(pr), intent(in) :: box,rcut
+    real(pr), intent(in) :: box, rcut
 
-    real(pr), parameter :: precision=-log(1.0e-5_pr)
-    integer :: i, j, k, ix, iy, iz, m
-    integer :: ti, tj
+    real(pr), parameter :: precision = -log(1.0e-5_pr)
+    integer :: i, j, kl, ix, iy, iz, m, k_global, ierr
     real(pr) :: theta, z(3), mvec(3), m2
+    integer(c_intptr_t) :: alloc_local
 
-    !** Determine alpha and kmax
-    alpha=sqrt(precision)/rcut
-    alpha_by_sqrt_pi=alpha/sqrt(PI)
-    two_alpha_by_sqrt_pi=2._pr*alpha/sqrt(PI)
+    alpha              = sqrt(precision)/rcut
+    alpha_by_sqrt_pi   = alpha/sqrt(PI)
+    two_alpha_by_sqrt_pi = 2._pr*alpha/sqrt(PI)
 
-    Kf=ceiling(box/1.0)  !** grid spacing around 1.0 Ang
-    if(mod(Kf,2) == 1)Kf=Kf+1
-    
-    allocate(PSI(Kf,Kf,Kf))
-    PSI = 0._pr   ! ESSENTIAL: m=0 (DC) mode is skipped in loop below;
-                  ! without this, PSI(1,1,1) is uninitialized garbage
-                  ! which corrupts the entire backward FFT stochastically
-    !** Compute Kfactor
-    do i=1,Kf
-      ix = mod(i-1+Kf/2, Kf) - Kf/2
-      theta=TWOPI*real(i-1,pr)/real(Kf,pr)
-      z(1) = 4._pr*(2._pr + cos(theta))**2 
-      do j=1,Kf
-        iy = mod(j-1+Kf/2, Kf) - Kf/2
-        theta=TWOPI*real(j-1,pr)/real(Kf,pr)
-        z(2) = 4._pr*(2._pr + cos(theta))**2 
-        do k=1,Kf
-          iz = mod(k-1+Kf/2, Kf) - Kf/2
-          theta=TWOPI*real(k-1,pr)/real(Kf,pr)
-          z(3) = 4._pr*(2._pr + cos(theta))**2 
+    Kf = ceiling(box/1.0)
+    if(mod(Kf,2) == 1) Kf = Kf+1
+
+    call fftw_mpi_init()
+
+    alloc_local = fftw_mpi_local_size_3d( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
+        int(CART_COMM,c_int32_t), local_n0, local_0_start)
+
+    pQ    = fftw_alloc_complex(alloc_local)
+    pQinv = fftw_alloc_complex(alloc_local)
+    call c_f_pointer(pQ,    Q_slab,    [Kf, Kf, int(local_n0)])
+    call c_f_pointer(pQinv, Qinv_slab, [Kf, Kf, int(local_n0)])
+
+    allocate(Q_full(Kf,Kf,Kf), Qinv_full(Kf,Kf,Kf))
+
+    ! PSI only for this rank's z-planes; DC mode (m=0) left as 0
+    allocate(PSI(Kf, Kf, local_n0))
+    PSI = 0._pr
+    do kl = 1, int(local_n0)
+      k_global = int(local_0_start) + kl          ! 1-based global k-index
+      iz    = mod(k_global - 1 + Kf/2, Kf) - Kf/2
+      theta = TWOPI*real(k_global-1,pr)/real(Kf,pr)
+      z(3)  = 4._pr*(2._pr + cos(theta))**2
+      do j = 1, Kf
+        iy    = mod(j-1+Kf/2, Kf) - Kf/2
+        theta = TWOPI*real(j-1,pr)/real(Kf,pr)
+        z(2)  = 4._pr*(2._pr + cos(theta))**2
+        do i = 1, Kf
+          ix    = mod(i-1+Kf/2, Kf) - Kf/2
+          theta = TWOPI*real(i-1,pr)/real(Kf,pr)
+          z(1)  = 4._pr*(2._pr + cos(theta))**2
           m = ix**2 + iy**2 + iz**2
-          If( m /= 0) Then
-            mvec=(/ real(ix,pr)/box, real(iy,pr)/box, real(iz,pr)/box/)
-            m2 = mvec(1)**2+mvec(2)**2+mvec(3)**2
-            PSI(i,j,k) = Exp(-m2*PI**2/alpha**2)/(m2)*(36.**3)/z(1)/z(2)/z(3)
-          End If
+          if(m /= 0) then
+            mvec = [real(ix,pr)/box, real(iy,pr)/box, real(iz,pr)/box]
+            m2 = mvec(1)**2 + mvec(2)**2 + mvec(3)**2
+            PSI(i,j,kl) = exp(-m2*PI**2/alpha**2)/(m2)*(36._pr**3)/z(1)/z(2)/z(3)
+          end if
         end do
       end do
     end do
 
-    pQ=fftw_alloc_complex(int(Kf*Kf*Kf,c_size_t))
-    pQinv=fftw_alloc_complex(int(Kf*Kf*Kf,c_size_t))
-    call c_f_pointer(pQ,Q,[Kf,Kf,Kf])
-    call c_f_pointer(pQinv,Qinv,[Kf,Kf,Kf])
-    Plan_f=fftw_plan_dft_3d(Kf, Kf, Kf ,Q,Qinv,FFTW_FORWARD, FFTW_ESTIMATE)
-    Plan_b=fftw_plan_dft_3d(Kf, Kf, Kf,Qinv,Qinv,FFTW_BACKWARD, FFTW_ESTIMATE)
+    ! slab metadata for MPI_Reduce_scatter / MPI_Allgatherv
+    allocate(slab_counts(0:nprocs-1), slab_displs(0:nprocs-1))
+    call MPI_Allgather(int(local_n0*Kf*Kf), 1, MPI_INTEGER, &
+                       slab_counts, 1, MPI_INTEGER, CART_COMM, ierr)
+    slab_displs(0) = 0
+    do i = 1, nprocs-1
+      slab_displs(i) = slab_displs(i-1) + slab_counts(i-1)
+    end do
+
+    Plan_f = fftw_mpi_plan_dft_3d( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
+        Q_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_FORWARD, FFTW_ESTIMATE)
+    Plan_b = fftw_mpi_plan_dft_3d( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
+        Qinv_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_BACKWARD, FFTW_ESTIMATE)
 
   end subroutine Initialize_spme4
 
@@ -826,7 +851,7 @@ contains
   module subroutine compute_forces_spme4(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: atm,atype,i,j,k,ix,iy,iz,ierr
+    integer :: atm,atype,i,j,k,kl,ix,iy,iz,ierr
     real(pr), dimension(3) :: u,z1,z2,z3,z4
     real(pr), dimension(3) :: z22,z23,z24,z25
     real(pr), dimension(3) :: z32,z33,z34,z35
@@ -856,7 +881,7 @@ contains
     ax=0._dp
     ay=0._dp
     az=0._dp
-    Q=cmplx(0._dp)
+    Q_full=cmplx(0._dp, 0._dp)
 
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
@@ -896,38 +921,36 @@ contains
 !DIR$ UNROLL(4)
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
-            Q(ix,iy,iz)=Q(ix,iy,iz)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
+            Q_full(ix,iy,iz)=Q_full(ix,iy,iz)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
           end do
         end do
       end do
     end do
 
-    !** Assemble global charge grid: each rank contributes its local atoms' charges.
-    call MPI_Allreduce(MPI_IN_PLACE, Q, Kf*Kf*Kf, &
-                       MPI_DOUBLE_COMPLEX, MPI_SUM, CART_COMM, ierr)
+    !** Distribute charge grid: each rank sums all contributions for its z-slab.
+    call MPI_Reduce_scatter(Q_full, Q_slab, slab_counts, MPI_DOUBLE_COMPLEX, MPI_SUM, CART_COMM, ierr)
 
-    !** Calculate Ewald Fourier Energy
-    call fftw_execute_dft(Plan_f,Q,Qinv)
+    !** Distributed forward FFT
+    call fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)
 
-    do k=1,Kf
+    !** PSI multiply + k-space energy (fac * PSI * |FFT(Q)|^2)
+    do kl=1,int(local_n0)
       do j=1,Kf
 !DIR$ VECTOR ALWAYS
         do i=1,Kf
-          Qinv(i,j,k)=PSI(i,j,k)*Qinv(i,j,k)
+          ePot=ePot+fac*real(PSI(i,j,kl)*conjg(Qinv_slab(i,j,kl))*Qinv_slab(i,j,kl),dp)
+          Qinv_slab(i,j,kl)=PSI(i,j,kl)*Qinv_slab(i,j,kl)
         end do
       end do
     end do
+    call MPI_Allreduce(MPI_IN_PLACE, ePot, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
 
-    call fftw_execute_dft(Plan_b,Qinv,Qinv)
+    !** Distributed backward FFT
+    call fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)
 
-    !** Reciprocal energy is identical on every rank
-    do k=1,Kf
-      do j=1,Kf
-        do i=1,Kf
-          ePot=ePot+Q(i,j,k)*Qinv(i,j,k)*fac
-        end do
-      end do
-    end do
+    !** Gather real-space Qinv to all ranks for force interpolation
+    call MPI_Allgatherv(Qinv_slab, int(local_n0*Kf*Kf), MPI_DOUBLE_COMPLEX, &
+                        Qinv_full, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, CART_COMM, ierr)
 
     ! Force estimation: local atoms only; B-splines recomputed to avoid storing dQdx
     do atm=1,nlocal
@@ -968,7 +991,7 @@ contains
 !DIR$ UNROLL(4)
           do i=1,4
             ix=mod(Kf+iu(1)-i+1,Kf)+1
-            Qr = real(Qinv(ix,iy,iz),pr)
+            Qr = real(Qinv_full(ix,iy,iz),pr)
             fvec(1)=fvec(1)+qfac*AAX(i,1)*A(j,2)*A(k,3)*Qr
             fvec(2)=fvec(2)+qfac*A(i,1)*AAX(j,2)*A(k,3)*Qr
             fvec(3)=fvec(3)+qfac*A(i,1)*A(j,2)*AAX(k,3)*Qr

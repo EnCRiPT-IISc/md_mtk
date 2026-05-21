@@ -173,6 +173,7 @@ contains
 
     tag="kspace"
     call jCore%get(p0,tag,mtk%kspace,is_found)
+    if(.not. is_found)mtk%kspace=.true.
 
     call json%destroy()
 
