@@ -17,8 +17,14 @@ submodule(mtk_class) forces
   type(c_ptr) :: Plan_f, Plan_b, pQ, pQinv
   integer(c_intptr_t) :: local_n0, local_0_start
   complex(c_double_complex), pointer :: Q_slab(:,:,:), Qinv_slab(:,:,:)
-  complex(c_double_complex), allocatable :: Q_full(:,:,:), Qinv_full(:,:,:)
+  complex(c_double_complex), allocatable :: Qinv_full(:,:,:)
   integer, allocatable :: slab_counts(:), slab_displs(:)
+  integer :: iallgv_req
+  ! [Change C] Alltoallv charge distribution (replaces Q_full + MPI_Reduce_scatter)
+  complex(c_double_complex), allocatable :: spme_sbuf(:,:,:)    ! (Kf,Kf,Kf) send buffer
+  complex(c_double_complex), allocatable :: spme_rbuf(:,:,:,:)  ! (Kf,Kf,local_n0,0:nprocs-1)
+  integer, allocatable :: spme_recv_counts(:)   ! = local_n0*Kf*Kf for all senders
+  integer, allocatable :: spme_recv_displs(:)   ! = r * local_n0*Kf*Kf
 
   interface
     subroutine forces_lj_avx(rx,ry,rz,box,rcutsq, &
@@ -304,7 +310,10 @@ contains
     call c_f_pointer(pQ,    Q_slab,    [Kf, Kf, int(local_n0)])
     call c_f_pointer(pQinv, Qinv_slab, [Kf, Kf, int(local_n0)])
 
-    allocate(Q_full(Kf,Kf,Kf), Qinv_full(Kf,Kf,Kf))
+    allocate(Qinv_full(Kf,Kf,Kf))
+    allocate(spme_sbuf(Kf, Kf, Kf))
+    allocate(spme_rbuf(Kf, Kf, int(local_n0), 0:nprocs-1))
+    allocate(spme_recv_counts(0:nprocs-1), spme_recv_displs(0:nprocs-1))
 
     ! PSI only for this rank's z-planes; DC mode (m=0) left as 0
     allocate(PSI(Kf, Kf, local_n0))
@@ -332,13 +341,19 @@ contains
       end do
     end do
 
-    ! slab metadata for MPI_Reduce_scatter / MPI_Allgatherv
+    ! slab metadata for MPI_Allgatherv / MPI_Alltoallv
     allocate(slab_counts(0:nprocs-1), slab_displs(0:nprocs-1))
     call MPI_Allgather(int(local_n0*Kf*Kf), 1, MPI_INTEGER, &
                        slab_counts, 1, MPI_INTEGER, CART_COMM, ierr)
     slab_displs(0) = 0
     do i = 1, nprocs-1
       slab_displs(i) = slab_displs(i-1) + slab_counts(i-1)
+    end do
+
+    ! [Change C] Recv metadata: this rank always receives local_n0*Kf*Kf from every sender
+    do i = 0, nprocs-1
+      spme_recv_counts(i) = int(local_n0) * Kf * Kf
+      spme_recv_displs(i) = i * int(local_n0) * Kf * Kf
     end do
 
     Plan_f = fftw_mpi_plan_dft_3d( &
@@ -851,7 +866,7 @@ contains
   module subroutine compute_forces_spme4(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: atm,atype,i,j,k,kl,ix,iy,iz,ierr
+    integer :: atm,atype,i,j,k,kl,ix,iy,iz,ierr,r,iz_0
     real(pr), dimension(3) :: u,z1,z2,z3,z4
     real(pr), dimension(3) :: z22,z23,z24,z25
     real(pr), dimension(3) :: z32,z33,z34,z35
@@ -868,6 +883,7 @@ contains
 
     real(pr) :: fac, qfac, Qr
     real(dp) :: ePot_self
+    real(dp) :: ePot_buf(2)
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, box=>mtk%box, &
       boxinv=>mtk%boxinv, ax=>mtk%ax(:,6), ay=>mtk%ay(:,6), az=>mtk%az(:,6), ePot=>mtk%ePot(6), &
@@ -881,7 +897,8 @@ contains
     ax=0._dp
     ay=0._dp
     az=0._dp
-    Q_full=cmplx(0._dp, 0._dp)
+    Q_slab    = cmplx(0._dp, 0._dp)
+    spme_sbuf = cmplx(0._dp, 0._dp)
 
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
@@ -912,23 +929,41 @@ contains
       A(4,1:3)=z4**3/6._pr
       AAX(4,1:3)=3._pr*z4**2/6._pr
 
-!DIR$ UNROLL(4)
       do k=1,4
-        iz=mod(Kf+iu(3)-k+1,Kf)+1
+        iz_0 = mod(Kf+iu(3)-k+1, Kf)        ! 0-indexed global z-plane
+        if (iz_0 >= int(local_0_start) .and. iz_0 < int(local_0_start)+int(local_n0)) then
+          kl = iz_0 - int(local_0_start) + 1 ! 1-indexed local slab slot
 !DIR$ UNROLL(4)
-        do j=1,4
-          iy=mod(Kf+iu(2)-j+1,Kf)+1
+          do j=1,4
+            iy=mod(Kf+iu(2)-j+1,Kf)+1
 !DIR$ UNROLL(4)
-          do i=1,4
-            ix=mod(Kf+iu(1)-i+1,Kf)+1
-            Q_full(ix,iy,iz)=Q_full(ix,iy,iz)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
+            do i=1,4
+              ix=mod(Kf+iu(1)-i+1,Kf)+1
+              Q_slab(ix,iy,kl)=Q_slab(ix,iy,kl)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
+            end do
           end do
-        end do
+        else
+!DIR$ UNROLL(4)
+          do j=1,4
+            iy=mod(Kf+iu(2)-j+1,Kf)+1
+!DIR$ UNROLL(4)
+            do i=1,4
+              ix=mod(Kf+iu(1)-i+1,Kf)+1
+              spme_sbuf(ix,iy,iz_0+1)=spme_sbuf(ix,iy,iz_0+1) &
+                                      +Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
+            end do
+          end do
+        end if
       end do
     end do
 
-    !** Distribute charge grid: each rank sums all contributions for its z-slab.
-    call MPI_Reduce_scatter(Q_full, Q_slab, slab_counts, MPI_DOUBLE_COMPLEX, MPI_SUM, CART_COMM, ierr)
+    !** Distribute charge contributions to owning z-slab ranks via Alltoallv, then accumulate
+    call MPI_Alltoallv(spme_sbuf, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, &
+                       spme_rbuf, spme_recv_counts, spme_recv_displs, MPI_DOUBLE_COMPLEX, &
+                       CART_COMM, ierr)
+    do r = 0, nprocs-1
+      Q_slab(:,:,:) = Q_slab(:,:,:) + spme_rbuf(:,:,:,r)
+    end do
 
     !** Distributed forward FFT
     call fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)
@@ -943,74 +978,23 @@ contains
         end do
       end do
     end do
-    call MPI_Allreduce(MPI_IN_PLACE, ePot, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
-
     !** Distributed backward FFT
     call fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)
 
-    !** Gather real-space Qinv to all ranks for force interpolation
-    call MPI_Allgatherv(Qinv_slab, int(local_n0*Kf*Kf), MPI_DOUBLE_COMPLEX, &
-                        Qinv_full, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, CART_COMM, ierr)
+    !** Start non-blocking gather of Qinv_full; overlap with self+intra below
+    call MPI_Iallgatherv(Qinv_slab, int(local_n0*Kf*Kf), MPI_DOUBLE_COMPLEX, &
+                         Qinv_full, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, &
+                         CART_COMM, iallgv_req, ierr)
 
-    ! Force estimation: local atoms only; B-splines recomputed to avoid storing dQdx
-    do atm=1,nlocal
-      atype=AtomType(AtomId(atm))
-      u(1)=real(Kf,pr)*(rx(atm)*boxinv-real(floor(rx(atm)*boxinv),pr))
-      u(2)=real(Kf,pr)*(ry(atm)*boxinv-real(floor(ry(atm)*boxinv),pr))
-      u(3)=real(Kf,pr)*(rz(atm)*boxinv-real(floor(rz(atm)*boxinv),pr))
-      iu=floor(u)
-
-      z1=u-iu
-      A(1,1:3)=z1**3/6._pr
-      AAX(1,1:3)=-3._pr*z1**2/6._pr
-
-      z2=u-iu+1._pr
-      z22=z2*z2
-      z23=z22*z2
-      A(2,1:3)=(-3._pr*z23+12._pr*(z22-z2)+4._pr)/6._pr
-      AAX(2,1:3)=(9._pr*z22-24._pr*z2+12._pr)/6._pr
-
-      z3=u-iu+2._pr
-      z32=z3*z3
-      z33=z32*z3
-      A(3,1:3)=(3._pr*z33-24._pr*z32+60._pr*z3-44._pr)/6._pr
-      AAX(3,1:3)=(-9._pr*z32+48._pr*z3-60._pr)/6._pr
-
-      z4=4._pr-(u-iu+3._pr)
-      A(4,1:3)=z4**3/6._pr
-      AAX(4,1:3)=3._pr*z4**2/6._pr
-
-      qfac = Charge(atype)*Kf*boxinv
-      fvec=0._pr
-!DIR$ UNROLL(4)
-      do k=1,4
-        iz=mod(Kf+iu(3)-k+1,Kf)+1
-!DIR$ UNROLL(4)
-        do j=1,4
-          iy=mod(Kf+iu(2)-j+1,Kf)+1
-!DIR$ UNROLL(4)
-          do i=1,4
-            ix=mod(Kf+iu(1)-i+1,Kf)+1
-            Qr = real(Qinv_full(ix,iy,iz),pr)
-            fvec(1)=fvec(1)+qfac*AAX(i,1)*A(j,2)*A(k,3)*Qr
-            fvec(2)=fvec(2)+qfac*A(i,1)*AAX(j,2)*A(k,3)*Qr
-            fvec(3)=fvec(3)+qfac*A(i,1)*A(j,2)*AAX(k,3)*Qr
-          end do
-        end do
-      end do
-      ax(atm)=fvec(1)/(Volume*PI)*MassInv(atype)
-      ay(atm)=fvec(2)/(Volume*PI)*MassInv(atype)
-      az(atm)=fvec(3)/(Volume*PI)*MassInv(atype)
-    end do
-
+    !** Self energy: local atoms only (overlaps with Iallgatherv; does not touch Qinv_full)
     ePot_self=0._dp
-    !** Self energy: local atoms only
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
       ePot_self=ePot_self-alpha_by_sqrt_pi*Charge(atype)**2
     end do
 
-    !** Intramolecular correction: canonical owner is the rank where gid1 is local.
+    !** Intramolecular correction (overlaps with Iallgatherv; does not touch Qinv_full)
+    !** Canonical owner is the rank where gid1 is local.
     !** Both atoms are guaranteed present (local or ghost) since bond lengths << ghost extent.
     NumberOfSpecialBonds=size(SpecialBondList,2)
     do k=1,NumberOfSpecialBonds
@@ -1058,8 +1042,66 @@ contains
       end if
     end do
 
-    call MPI_Allreduce(MPI_IN_PLACE, ePot_self, 1, &
-                       MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+    !** Wait for Qinv_full to be ready before force interpolation
+    call MPI_Wait(iallgv_req, MPI_STATUS_IGNORE, ierr)
+
+    ! Force estimation: local atoms only; B-splines recomputed to avoid storing dQdx
+    ! ax/ay/az already contain intramolecular contributions; accumulate with +=
+    do atm=1,nlocal
+      atype=AtomType(AtomId(atm))
+      u(1)=real(Kf,pr)*(rx(atm)*boxinv-real(floor(rx(atm)*boxinv),pr))
+      u(2)=real(Kf,pr)*(ry(atm)*boxinv-real(floor(ry(atm)*boxinv),pr))
+      u(3)=real(Kf,pr)*(rz(atm)*boxinv-real(floor(rz(atm)*boxinv),pr))
+      iu=floor(u)
+
+      z1=u-iu
+      A(1,1:3)=z1**3/6._pr
+      AAX(1,1:3)=-3._pr*z1**2/6._pr
+
+      z2=u-iu+1._pr
+      z22=z2*z2
+      z23=z22*z2
+      A(2,1:3)=(-3._pr*z23+12._pr*(z22-z2)+4._pr)/6._pr
+      AAX(2,1:3)=(9._pr*z22-24._pr*z2+12._pr)/6._pr
+
+      z3=u-iu+2._pr
+      z32=z3*z3
+      z33=z32*z3
+      A(3,1:3)=(3._pr*z33-24._pr*z32+60._pr*z3-44._pr)/6._pr
+      AAX(3,1:3)=(-9._pr*z32+48._pr*z3-60._pr)/6._pr
+
+      z4=4._pr-(u-iu+3._pr)
+      A(4,1:3)=z4**3/6._pr
+      AAX(4,1:3)=3._pr*z4**2/6._pr
+
+      qfac = Charge(atype)*Kf*boxinv
+      fvec=0._pr
+!DIR$ UNROLL(4)
+      do k=1,4
+        iz=mod(Kf+iu(3)-k+1,Kf)+1
+!DIR$ UNROLL(4)
+        do j=1,4
+          iy=mod(Kf+iu(2)-j+1,Kf)+1
+!DIR$ UNROLL(4)
+          do i=1,4
+            ix=mod(Kf+iu(1)-i+1,Kf)+1
+            Qr = real(Qinv_full(ix,iy,iz),pr)
+            fvec(1)=fvec(1)+qfac*AAX(i,1)*A(j,2)*A(k,3)*Qr
+            fvec(2)=fvec(2)+qfac*A(i,1)*AAX(j,2)*A(k,3)*Qr
+            fvec(3)=fvec(3)+qfac*A(i,1)*A(j,2)*AAX(k,3)*Qr
+          end do
+        end do
+      end do
+      ax(atm)=ax(atm)+fvec(1)/(Volume*PI)*MassInv(atype)
+      ay(atm)=ay(atm)+fvec(2)/(Volume*PI)*MassInv(atype)
+      az(atm)=az(atm)+fvec(3)/(Volume*PI)*MassInv(atype)
+    end do
+
+    ePot_buf(1) = ePot
+    ePot_buf(2) = ePot_self
+    call MPI_Allreduce(MPI_IN_PLACE, ePot_buf, 2, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+    ePot      = ePot_buf(1)
+    ePot_self = ePot_buf(2)
     ePot=ePot+ePot_self
 
     !** Convert energy units
