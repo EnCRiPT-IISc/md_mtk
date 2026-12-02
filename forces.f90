@@ -17,14 +17,28 @@ submodule(mtk_class) forces
   type(c_ptr) :: Plan_f, Plan_b, pQ, pQinv
   integer(c_intptr_t) :: local_n0, local_0_start
   complex(c_double_complex), pointer :: Q_slab(:,:,:), Qinv_slab(:,:,:)
-  complex(c_double_complex), allocatable :: Qinv_full(:,:,:)
-  integer, allocatable :: slab_counts(:), slab_displs(:)
-  integer :: iallgv_req
-  ! [Change C] Alltoallv charge distribution (replaces Q_full + MPI_Reduce_scatter)
-  complex(c_double_complex), allocatable :: spme_sbuf(:,:,:)    ! (Kf,Kf,Kf) send buffer
-  complex(c_double_complex), allocatable :: spme_rbuf(:,:,:,:)  ! (Kf,Kf,local_n0,0:nprocs-1)
-  integer, allocatable :: spme_recv_counts(:)   ! = local_n0*Kf*Kf for all senders
-  integer, allocatable :: spme_recv_displs(:)   ! = r * local_n0*Kf*Kf
+  !** Rank-1 views of Q_slab / Qinv_slab for indexed pack and unpack
+  complex(c_double_complex), pointer :: Q_lin(:), Qinv_lin(:)
+
+  !** Grid transfer between bricks and the FFT layout.
+  !** Each rank holds a real-valued "brick": the part of the grid its own atoms touch
+  !** (its sub-domain plus the B-spline stencil and an atom-drift margin). Only the
+  !** overlap of a brick with another rank's FFT box is exchanged with that rank.
+  !** The FFT layout enters only through the box each rank owns (fft_box in
+  !** Initialize_spme4), so the transfer does not assume z-slabs.
+  integer :: brick_lo(3)   ! lowest grid index of the brick per dimension (unwrapped, 0-based)
+  integer :: brick_n(3)    ! brick extent per dimension (at most Kf)
+  real(dp), allocatable :: Qbrick(:)   ! brick values, cell (i,j,k) at i+n1*((j-1)+n2*(k-1))
+  !** Brick side: cells of this rank's brick that FFT rank s owns are
+  !** b_idx(b_off(s)+1:b_off(s+1)) (linear indices into Qbrick); b_buf is the message buffer.
+  integer, allocatable :: b_off(:), b_idx(:)
+  real(dp), allocatable :: b_buf(:)
+  !** FFT side: cells of rank r's brick that this rank owns are
+  !** f_idx(f_off(r)+1:f_off(r+1)) (linear indices into Q_lin / Qinv_lin), in the same order.
+  integer, allocatable :: f_off(:), f_idx(:)
+  real(dp), allocatable :: f_buf(:)
+  integer, allocatable :: xfer_req(:)
+  integer, parameter :: TAG_SPREAD = 201, TAG_FIELD = 202
 
   interface
     subroutine forces_lj_avx(rx,ry,rz,box,rcutsq, &
@@ -283,14 +297,18 @@ contains
   end subroutine build_bonded_list
 
   !=============================================================================================================================
-  module subroutine Initialize_spme4(box, rcut)
+  module subroutine Initialize_spme4(box, rcut, neigh_skin)
     implicit none
-    real(pr), intent(in) :: box, rcut
+    real(pr), intent(in) :: box, rcut, neigh_skin
 
     real(pr), parameter :: precision = -log(1.0e-5_pr)
     integer :: i, j, kl, ix, iy, iz, m, k_global, ierr
     real(pr) :: theta, z(3), mvec(3), m2
     integer(c_intptr_t) :: alloc_local
+    integer :: d, r, n, glo, ghi
+    real(pr) :: margin
+    integer :: fft_box(2,3)   ! grid box this rank holds for the FFT: (lo:hi, dim), 0-based
+    integer, allocatable :: fft_box_all(:,:,:), brick_lo_all(:,:), brick_n_all(:,:)
 
     alpha              = sqrt(precision)/rcut
     alpha_by_sqrt_pi   = alpha/sqrt(PI)
@@ -309,11 +327,8 @@ contains
     pQinv = fftw_alloc_complex(alloc_local)
     call c_f_pointer(pQ,    Q_slab,    [Kf, Kf, int(local_n0)])
     call c_f_pointer(pQinv, Qinv_slab, [Kf, Kf, int(local_n0)])
-
-    allocate(Qinv_full(Kf,Kf,Kf))
-    allocate(spme_sbuf(Kf, Kf, Kf))
-    allocate(spme_rbuf(Kf, Kf, int(local_n0), 0:nprocs-1))
-    allocate(spme_recv_counts(0:nprocs-1), spme_recv_displs(0:nprocs-1))
+    call c_f_pointer(pQ,    Q_lin,    [Kf*Kf*int(local_n0)])
+    call c_f_pointer(pQinv, Qinv_lin, [Kf*Kf*int(local_n0)])
 
     ! PSI only for this rank's z-planes; DC mode (m=0) left as 0
     allocate(PSI(Kf, Kf, local_n0))
@@ -341,20 +356,54 @@ contains
       end do
     end do
 
-    ! slab metadata for MPI_Allgatherv / MPI_Alltoallv
-    allocate(slab_counts(0:nprocs-1), slab_displs(0:nprocs-1))
-    call MPI_Allgather(int(local_n0*Kf*Kf), 1, MPI_INTEGER, &
-                       slab_counts, 1, MPI_INTEGER, CART_COMM, ierr)
-    slab_displs(0) = 0
-    do i = 1, nprocs-1
-      slab_displs(i) = slab_displs(i-1) + slab_counts(i-1)
+    !** Brick of this rank. Grid indices are measured from r=0, as in the spreading loop.
+    !** An atom at coordinate r sits in cell floor(Kf*r/box) and its 4th-order stencil
+    !** reaches 3 cells below it. Atoms can leave the sub-domain between neighbor-list
+    !** rebuilds by the displacement that triggers a rebuild (see nlist_update); half a
+    !** grid spacing is added on top of that.
+    margin = sqrt(0.5_pr*neigh_skin) + 0.5_pr*box/real(Kf,pr)
+    do d = 1, 3
+      glo = floor(real(Kf,pr)*(domlo(d)-margin)/box) - 3
+      ghi = floor(real(Kf,pr)*(domhi(d)+margin)/box)
+      brick_lo(d) = glo
+      brick_n(d)  = min(ghi-glo+1, Kf)   ! a brick wider than the box is the whole periodic range
     end do
+    allocate(Qbrick(product(brick_n)))
 
-    ! [Change C] Recv metadata: this rank always receives local_n0*Kf*Kf from every sender
-    do i = 0, nprocs-1
-      spme_recv_counts(i) = int(local_n0) * Kf * Kf
-      spme_recv_displs(i) = i * int(local_n0) * Kf * Kf
+    !** Grid box this rank holds for the FFT (z-slabs with FFTW-MPI)
+    fft_box(:,1) = [0, Kf-1]
+    fft_box(:,2) = [0, Kf-1]
+    fft_box(:,3) = [int(local_0_start), int(local_0_start+local_n0)-1]
+
+    allocate(fft_box_all(2,3,0:nprocs-1), brick_lo_all(3,0:nprocs-1), brick_n_all(3,0:nprocs-1))
+    call MPI_Allgather(fft_box,  6, MPI_INTEGER, fft_box_all,  6, MPI_INTEGER, CART_COMM, ierr)
+    call MPI_Allgather(brick_lo, 3, MPI_INTEGER, brick_lo_all, 3, MPI_INTEGER, CART_COMM, ierr)
+    call MPI_Allgather(brick_n,  3, MPI_INTEGER, brick_n_all,  3, MPI_INTEGER, CART_COMM, ierr)
+
+    !** Transfer lists: count, then fill
+    allocate(b_off(0:nprocs), f_off(0:nprocs))
+    b_off(0) = 0;  f_off(0) = 0
+    do r = 0, nprocs-1
+      call brick_box_overlap(brick_lo, brick_n, fft_box_all(:,:,r), n)
+      b_off(r+1) = b_off(r) + n
+      call brick_box_overlap(brick_lo_all(:,r), brick_n_all(:,r), fft_box, n)
+      f_off(r+1) = f_off(r) + n
     end do
+    !** the FFT boxes partition the grid, so every brick cell has exactly one owner
+    if (b_off(nprocs) /= product(brick_n)) then
+      write(*,*) 'ERROR: SPME brick cells are not covered exactly once by the FFT layout, rank', myrank
+      call mpi_abort(CART_COMM, 1, ierr)
+    end if
+    allocate(b_idx(b_off(nprocs)), b_buf(b_off(nprocs)))
+    allocate(f_idx(f_off(nprocs)), f_buf(f_off(nprocs)))
+    do r = 0, nprocs-1
+      call brick_box_overlap(brick_lo, brick_n, fft_box_all(:,:,r), n, &
+                             bidx=b_idx(b_off(r)+1:b_off(r+1)))
+      call brick_box_overlap(brick_lo_all(:,r), brick_n_all(:,r), fft_box, n, &
+                             fidx=f_idx(f_off(r)+1:f_off(r+1)))
+    end do
+    allocate(xfer_req(2*nprocs))
+    deallocate(fft_box_all, brick_lo_all, brick_n_all)
 
     Plan_f = fftw_mpi_plan_dft_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
@@ -364,6 +413,73 @@ contains
         Qinv_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_BACKWARD, FFTW_ESTIMATE)
 
   end subroutine Initialize_spme4
+
+  !=============================================================================================
+  !** Cells of the brick (blo, bn) that lie inside the grid box fb, visited in brick order.
+  !** n is their number. Optionally returns their linear indices in the brick (bidx) and
+  !** in the box (fidx). The brick is periodic: brick cell l maps to grid index
+  !** modulo(blo+l-1, Kf).
+  subroutine brick_box_overlap(blo, bn, fb, n, bidx, fidx)
+    integer, intent(in)  :: blo(3), bn(3), fb(2,3)
+    integer, intent(out) :: n
+    integer, intent(out), optional :: bidx(:), fidx(:)
+
+    integer :: g(maxval(bn),3), cnt(3), fn(3), d, l, i, j, k, m
+    logical :: inside(maxval(bn),3)
+
+    do d = 1, 3
+      cnt(d) = 0
+      do l = 1, bn(d)
+        g(l,d) = modulo(blo(d)+l-1, Kf)
+        inside(l,d) = (g(l,d) >= fb(1,d) .and. g(l,d) <= fb(2,d))
+        if (inside(l,d)) cnt(d) = cnt(d) + 1
+      end do
+    end do
+    n = product(cnt)
+    if (n == 0) return
+    if (.not. (present(bidx) .or. present(fidx))) return
+
+    fn = fb(2,:) - fb(1,:) + 1
+    m = 0
+    do k = 1, bn(3)
+      if (.not. inside(k,3)) cycle
+      do j = 1, bn(2)
+        if (.not. inside(j,2)) cycle
+        do i = 1, bn(1)
+          if (.not. inside(i,1)) cycle
+          m = m + 1
+          if (present(bidx)) bidx(m) = i + bn(1)*((j-1) + bn(2)*(k-1))
+          if (present(fidx)) fidx(m) = (g(i,1)-fb(1,1)) + fn(1)*((g(j,2)-fb(1,2)) &
+                                       + fn(2)*(g(k,3)-fb(1,3))) + 1
+        end do
+      end do
+    end do
+  end subroutine brick_box_overlap
+
+  !=============================================================================================
+  !** Brick cells of the 4x4x4 B-spline stencil of an atom in grid cell iu (0-based):
+  !** stencil point (i,j,k) is Qbrick(jx(i)+jy(j)+jz(k)). inside is false when the stencil
+  !** does not fit in the brick, i.e. the atom is further outside the sub-domain than the
+  !** brick margin allows.
+  pure subroutine brick_stencil(iu, jx, jy, jz, inside)
+    integer, intent(in)  :: iu(3)
+    integer, intent(out) :: jx(4), jy(4), jz(4)
+    logical, intent(out) :: inside
+
+    integer :: d, k, l0, jl(4,3)
+
+    inside = .true.
+    do d = 1, 3
+      l0 = modulo(iu(d)-brick_lo(d), Kf)
+      if (brick_n(d) < Kf .and. (l0 < 3 .or. l0 >= brick_n(d))) inside = .false.
+      do k = 1, 4
+        jl(k,d) = modulo(l0-k+1, Kf)
+      end do
+    end do
+    jx = jl(:,1) + 1
+    jy = brick_n(1)*jl(:,2)
+    jz = brick_n(1)*brick_n(2)*jl(:,3)
+  end subroutine brick_stencil
 
   !=============================================================================================
   subroutine forces_lj(mtk)
@@ -866,7 +982,9 @@ contains
   module subroutine compute_forces_spme4(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: atm,atype,i,j,k,kl,ix,iy,iz,ierr,r,iz_0
+    integer :: atm,atype,i,j,k,kl,ierr,r,m,nreq
+    integer :: jx(4),jy(4),jz(4)
+    logical :: inside
     real(pr), dimension(3) :: u,z1,z2,z3,z4
     real(pr), dimension(3) :: z22,z23,z24,z25
     real(pr), dimension(3) :: z32,z33,z34,z35
@@ -897,8 +1015,8 @@ contains
     ax=0._dp
     ay=0._dp
     az=0._dp
-    Q_slab    = cmplx(0._dp, 0._dp)
-    spme_sbuf = cmplx(0._dp, 0._dp)
+    !** Spread the charge of local atoms onto this rank's brick
+    Qbrick = 0._dp
 
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
@@ -929,40 +1047,49 @@ contains
       A(4,1:3)=z4**3/6._pr
       AAX(4,1:3)=3._pr*z4**2/6._pr
 
+      call brick_stencil(iu, jx, jy, jz, inside)
+      if (.not. inside) then
+        write(*,'(a,i0,a,i0,a,3f10.3)') ' ERROR: SPME stencil outside the grid brick of rank ', &
+          myrank, ': atom ', AtomId(atm), ' at ', rx(atm), ry(atm), rz(atm)
+        call mpi_abort(CART_COMM, 1, ierr)
+      end if
+!DIR$ UNROLL(4)
       do k=1,4
-        iz_0 = mod(Kf+iu(3)-k+1, Kf)        ! 0-indexed global z-plane
-        if (iz_0 >= int(local_0_start) .and. iz_0 < int(local_0_start)+int(local_n0)) then
-          kl = iz_0 - int(local_0_start) + 1 ! 1-indexed local slab slot
 !DIR$ UNROLL(4)
-          do j=1,4
-            iy=mod(Kf+iu(2)-j+1,Kf)+1
+        do j=1,4
 !DIR$ UNROLL(4)
-            do i=1,4
-              ix=mod(Kf+iu(1)-i+1,Kf)+1
-              Q_slab(ix,iy,kl)=Q_slab(ix,iy,kl)+Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
-            end do
+          do i=1,4
+            m=jx(i)+jy(j)+jz(k)
+            Qbrick(m)=Qbrick(m)+Charge(atype)*A(i,1)*A(j,2)*A(k,3)
           end do
-        else
-!DIR$ UNROLL(4)
-          do j=1,4
-            iy=mod(Kf+iu(2)-j+1,Kf)+1
-!DIR$ UNROLL(4)
-            do i=1,4
-              ix=mod(Kf+iu(1)-i+1,Kf)+1
-              spme_sbuf(ix,iy,iz_0+1)=spme_sbuf(ix,iy,iz_0+1) &
-                                      +Charge(atype)*cmplx(A(i,1)*A(j,2)*A(k,3))
-            end do
-          end do
-        end if
+        end do
       end do
     end do
 
-    !** Distribute charge contributions to owning z-slab ranks via Alltoallv, then accumulate
-    call MPI_Alltoallv(spme_sbuf, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, &
-                       spme_rbuf, spme_recv_counts, spme_recv_displs, MPI_DOUBLE_COMPLEX, &
-                       CART_COMM, ierr)
+    !** Brick -> FFT layout: send each FFT rank the brick cells it owns; owners sum what
+    !** they receive (bricks of different ranks overlap in their margins)
+    nreq = 0
     do r = 0, nprocs-1
-      Q_slab(:,:,:) = Q_slab(:,:,:) + spme_rbuf(:,:,:,r)
+      if (r == myrank .or. f_off(r+1) == f_off(r)) cycle
+      nreq = nreq + 1
+      call MPI_Irecv(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_DOUBLE_PRECISION, r, &
+                     TAG_SPREAD, CART_COMM, xfer_req(nreq), ierr)
+    end do
+    do m = 1, size(b_idx)
+      b_buf(m) = Qbrick(b_idx(m))
+    end do
+    do r = 0, nprocs-1
+      if (r == myrank .or. b_off(r+1) == b_off(r)) cycle
+      nreq = nreq + 1
+      call MPI_Isend(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_DOUBLE_PRECISION, r, &
+                     TAG_SPREAD, CART_COMM, xfer_req(nreq), ierr)
+    end do
+    f_buf(f_off(myrank)+1:f_off(myrank+1)) = b_buf(b_off(myrank)+1:b_off(myrank+1))
+    call MPI_Waitall(nreq, xfer_req, MPI_STATUSES_IGNORE, ierr)
+
+    Q_slab = cmplx(0._dp, 0._dp, kind=c_double_complex)
+    do m = 1, size(f_idx)
+      Q_lin(f_idx(m)) = Q_lin(f_idx(m)) + f_buf(m)
     end do
 
     !** Distributed forward FFT
@@ -981,19 +1108,34 @@ contains
     !** Distributed backward FFT
     call fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)
 
-    !** Start non-blocking gather of Qinv_full; overlap with self+intra below
-    call MPI_Iallgatherv(Qinv_slab, int(local_n0*Kf*Kf), MPI_DOUBLE_COMPLEX, &
-                         Qinv_full, slab_counts, slab_displs, MPI_DOUBLE_COMPLEX, &
-                         CART_COMM, iallgv_req, ierr)
+    !** FFT layout -> brick: each owner sends every rank the real part of the cells in that
+    !** rank's brick. Non-blocking; overlaps with the self and intramolecular terms below.
+    nreq = 0
+    do r = 0, nprocs-1
+      if (r == myrank .or. b_off(r+1) == b_off(r)) cycle
+      nreq = nreq + 1
+      call MPI_Irecv(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_DOUBLE_PRECISION, r, &
+                     TAG_FIELD, CART_COMM, xfer_req(nreq), ierr)
+    end do
+    do m = 1, size(f_idx)
+      f_buf(m) = real(Qinv_lin(f_idx(m)), dp)
+    end do
+    do r = 0, nprocs-1
+      if (r == myrank .or. f_off(r+1) == f_off(r)) cycle
+      nreq = nreq + 1
+      call MPI_Isend(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_DOUBLE_PRECISION, r, &
+                     TAG_FIELD, CART_COMM, xfer_req(nreq), ierr)
+    end do
+    b_buf(b_off(myrank)+1:b_off(myrank+1)) = f_buf(f_off(myrank)+1:f_off(myrank+1))
 
-    !** Self energy: local atoms only (overlaps with Iallgatherv; does not touch Qinv_full)
+    !** Self energy: local atoms only (overlaps with the grid transfer; does not touch Qbrick)
     ePot_self=0._dp
     do atm=1,nlocal
       atype=AtomType(AtomId(atm))
       ePot_self=ePot_self-alpha_by_sqrt_pi*Charge(atype)**2
     end do
 
-    !** Intramolecular correction (overlaps with Iallgatherv; does not touch Qinv_full)
+    !** Intramolecular correction (overlaps with the grid transfer; does not touch Qbrick)
     !** Canonical owner is the rank where gid1 is local.
     !** Both atoms are guaranteed present (local or ghost) since bond lengths << ghost extent.
     NumberOfSpecialBonds=size(SpecialBondList,2)
@@ -1042,8 +1184,11 @@ contains
       end if
     end do
 
-    !** Wait for Qinv_full to be ready before force interpolation
-    call MPI_Wait(iallgv_req, MPI_STATUS_IGNORE, ierr)
+    !** Wait for the brick values, then unpack them for force interpolation
+    call MPI_Waitall(nreq, xfer_req, MPI_STATUSES_IGNORE, ierr)
+    do m = 1, size(b_idx)
+      Qbrick(b_idx(m)) = b_buf(m)
+    end do
 
     ! Force estimation: local atoms only; B-splines recomputed to avoid storing dQdx
     ! ax/ay/az already contain intramolecular contributions; accumulate with +=
@@ -1076,16 +1221,14 @@ contains
 
       qfac = Charge(atype)*Kf*boxinv
       fvec=0._pr
+      call brick_stencil(iu, jx, jy, jz, inside)
 !DIR$ UNROLL(4)
       do k=1,4
-        iz=mod(Kf+iu(3)-k+1,Kf)+1
 !DIR$ UNROLL(4)
         do j=1,4
-          iy=mod(Kf+iu(2)-j+1,Kf)+1
 !DIR$ UNROLL(4)
           do i=1,4
-            ix=mod(Kf+iu(1)-i+1,Kf)+1
-            Qr = real(Qinv_full(ix,iy,iz),pr)
+            Qr = real(Qbrick(jx(i)+jy(j)+jz(k)),pr)
             fvec(1)=fvec(1)+qfac*AAX(i,1)*A(j,2)*A(k,3)*Qr
             fvec(2)=fvec(2)+qfac*A(i,1)*AAX(j,2)*A(k,3)*Qr
             fvec(3)=fvec(3)+qfac*A(i,1)*A(j,2)*AAX(k,3)*Qr

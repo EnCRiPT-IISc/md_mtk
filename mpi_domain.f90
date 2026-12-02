@@ -10,23 +10,25 @@ submodule(mtk_class) mpi_domain
   !*************************************************************************
   use mpi
   implicit none
-!!$  save
 
   integer, dimension(3) :: dims, coords
   integer, dimension(6) :: face_neighbors  ! -x,+x,-y,+y,-z,+z
-  real(pr), dimension(3) :: domlo, domhi
 
-  ! Saved ghost-exchange metadata reused by ghost_update between rebuilds
-  integer :: ns_lo_sv(3), ns_hi_sv(3), nr_lo_sv(3), nr_hi_sv(3)
-  integer :: recv_hi_slot(3), recv_lo_slot(3)
+  ! Number of ghost-exchange hops per dimension: ceiling(rskin/domain width).
+  ! More than one hop is needed when a sub-domain is thinner than the ghost extent.
+  integer :: nhop(3), nhop_max
+
+  ! Saved ghost-exchange metadata reused by ghost_update between rebuilds, indexed (hop, dim)
+  integer, dimension(:,:), allocatable :: ns_lo_sv, ns_hi_sv, nr_lo_sv, nr_hi_sv
+  integer, dimension(:,:), allocatable :: recv_hi_slot, recv_lo_slot
   real(pr) :: wrap_lo_off(3), wrap_hi_off(3)
 
   real(pr), dimension(:,:), allocatable :: slo, shi, rlo, rhi
   integer, dimension(:), allocatable :: gslo, gshi, grlo, grhi
   real(pr), dimension(:,:), allocatable :: slo_m, shi_m, rlo_m, rhi_m
   integer, dimension(:), allocatable :: gslo_m, gshi_m, grlo_m, grhi_m
+  ! Send-index lists, one per dimension, concatenated over hops
   integer, dimension(:,:), allocatable  :: idx_lo, idx_hi
-  integer, dimension(4) :: ghost_d3_req   ! non-blocking MPI requests for dim-3 ghost update
 
 contains
 
@@ -70,13 +72,20 @@ contains
       end do
 
       rskin=mtk%rcut+mtk%neigh_skin
-      !** domain sizes should be larger than rskin
+      !** A domain thinner than rskin needs ghosts from beyond its nearest neighbor:
+      !** use ceiling(rskin/width) hops in that dimension.
+      !** Migration still moves an atom by at most one domain per rebuild, so the
+      !** domain must stay wider than the neighbor skin.
       do d = 1, 3
-        if ((domhi(d)-domlo(d)) <= rskin) then
-          if (myrank == 0) write(*,*) 'ERROR: domain size <= rskin in dimension', d
+        if ((domhi(d)-domlo(d)) <= neigh_skin) then
+          if (myrank == 0) write(*,*) 'ERROR: domain size <= neighbor skin in dimension', d
           call mpi_abort(MPI_Communicator, 1, ierr)
         end if
+        nhop(d) = ceiling(rskin/(box/real(dims(d),pr)))
       end do
+      nhop_max = maxval(nhop)
+      allocate(ns_lo_sv(nhop_max,3), ns_hi_sv(nhop_max,3), nr_lo_sv(nhop_max,3), nr_hi_sv(nhop_max,3))
+      allocate(recv_hi_slot(nhop_max,3), recv_lo_slot(nhop_max,3))
 
       !** Shift for wrapping coordinates in a PBC
       do d=1,3
@@ -94,7 +103,7 @@ contains
       max_buf=int(ghost_vol/vol*real(NumberOfAtoms,pr))*2   !** Twice the average number
       allocate(slo(3,max_buf), shi(3,max_buf), rlo(3,max_buf), rhi(3,max_buf))
       allocate(gslo(max_buf), gshi(max_buf), grlo(max_buf), grhi(max_buf))
-      allocate(idx_lo(max_buf,3), idx_hi(max_buf,3))
+      allocate(idx_lo(max_buf*nhop_max,3), idx_hi(max_buf*nhop_max,3))
       migrate_vol=maxval((/(domhi(1)-domlo(1))*(domhi(2)-domlo(2)),&
                    (domhi(1)-domlo(1))*(domhi(3)-domlo(3)),&
                    (domhi(2)-domlo(2))*(domhi(3)-domlo(3))/))*neigh_skin
@@ -103,6 +112,7 @@ contains
       allocate(gslo_m(max_buf), gshi_m(max_buf), grlo_m(max_buf), grhi_m(max_buf))
       
       if (myrank == 0) write(*,'(a,3i4)') ' MPI Cartesian grid:', dims
+      if (myrank == 0 .and. nhop_max > 1) write(*,'(a,3i4)') ' Ghost exchange hops:', nhop
     end associate
 
   end subroutine setup_mpi_domain
@@ -200,7 +210,8 @@ contains
   module subroutine ghost_exchange(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: d, i, ns_lo, ns_hi, nr_lo, nr_hi, ierr, ntotal
+    integer :: d, h, i, ns_lo, ns_hi, nr_lo, nr_hi, ierr, ntotal
+    integer :: off_lo, off_hi
     real(pr) :: rskin
 
     rskin=mtk%rcut+mtk%neigh_skin
@@ -210,36 +221,35 @@ contains
       nghosts = 0   !** number of ghost atoms
       ntotal  = nlocal
 
-      !** Use sequential exchanges across dimensions. Requires only 6 MPI messages to send 
+      !** Use sequential exchanges across dimensions. Requires only 6 MPI messages to send
       !** data over 26 neighbors. Idea proposed by Plimpton
       do d = 1, 3
+        !** offsets of the current hop in the per-dimension send-index lists
+        off_lo = 0;  off_hi = 0
+        nr_lo  = 0;  nr_hi  = 0
+       do h = 1, nhop(d)
         ns_lo = 0;  ns_hi = 0
-        do i = 1, ntotal
-          if (get_coord(rx,ry,rz,i,d) < domlo(d) + rskin) then
-            !** count
-            ns_lo = ns_lo + 1
-            !** index
-            idx_lo(ns_lo, d) = i
-            !** ghost buffer
-            slo(1,ns_lo) = rx(i);  slo(2,ns_lo) = ry(i);  slo(3,ns_lo) = rz(i)
-            gslo(ns_lo)  = AtomId(i)
-            ! Wrap coordinate if this face is the global periodic boundary
-            slo(d,ns_lo)=slo(d,ns_lo)+wrap_lo_off(d)
-          end if
-          if (get_coord(rx,ry,rz,i,d) > domhi(d) - rskin) then
-            !** count
-            ns_hi = ns_hi + 1
-            !** index
-            idx_hi(ns_hi, d) = i
-            !** ghost buffer
-            shi(1,ns_hi) = rx(i);  shi(2,ns_hi) = ry(i);  shi(3,ns_hi) = rz(i)
-            gshi(ns_hi)  = AtomId(i)
-            ! Wrap coordinate if this face is the global periodic boundary
-            shi(d,ns_hi)=shi(d,ns_hi)+wrap_hi_off(d)
-          end if
-        end do
+        if (h == 1) then
+          !** first hop: everything present at the start of this dimension
+          !** (local atoms and ghosts received in earlier dimensions)
+          do i = 1, ntotal
+            if (get_coord(rx,ry,rz,i,d) < domlo(d) + rskin) call add_lo(i)
+            if (get_coord(rx,ry,rz,i,d) > domhi(d) - rskin) call add_hi(i)
+          end do
+        else
+          !** later hops: forward ghosts received in the previous hop that the next
+          !** domain still needs. Ghosts that came from the high side go on to the
+          !** low neighbor and vice versa.
+          do i = recv_hi_slot(h-1,d), recv_hi_slot(h-1,d) + nr_hi - 1
+            if (get_coord(rx,ry,rz,i,d) < domlo(d) + rskin) call add_lo(i)
+          end do
+          do i = recv_lo_slot(h-1,d), recv_lo_slot(h-1,d) + nr_lo - 1
+            if (get_coord(rx,ry,rz,i,d) > domhi(d) - rskin) call add_hi(i)
+          end do
+        end if
         !** save counts for later usage in "ghost_update". idx_lo and idx_hi are already global variables
-        ns_lo_sv(d) = ns_lo;  ns_hi_sv(d) = ns_hi
+        ns_lo_sv(h,d) = ns_lo;  ns_hi_sv(h,d) = ns_hi
+        off_lo = off_lo + ns_lo;  off_hi = off_hi + ns_hi
 
         ! Exchange counts
         call mpi_sendrecv(ns_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 10+d, &
@@ -266,24 +276,48 @@ contains
                           CART_COMM, MPI_STATUS_IGNORE, ierr)
 
         ! Append received ghosts
-        recv_hi_slot(d) = ntotal + 1
+        recv_hi_slot(h,d) = ntotal + 1
         do i = 1, nr_hi
           ntotal = ntotal + 1;  nghosts = nghosts + 1
           rx(ntotal) = rhi(1,i);  ry(ntotal) = rhi(2,i);  rz(ntotal) = rhi(3,i)
           AtomId(ntotal) = grhi(i)
         end do
-        recv_lo_slot(d) = ntotal + 1
+        recv_lo_slot(h,d) = ntotal + 1
         do i = 1, nr_lo
           ntotal = ntotal + 1;  nghosts = nghosts + 1
           rx(ntotal) = rlo(1,i);  ry(ntotal) = rlo(2,i);  rz(ntotal) = rlo(3,i)
           AtomId(ntotal) = grlo(i)
         end do
         !** save counts for later usage in "ghost_update". idx_lo and idx_hi are already global variables
-        nr_hi_sv(d) = nr_hi;  nr_lo_sv(d) = nr_lo
+        nr_hi_sv(h,d) = nr_hi;  nr_lo_sv(h,d) = nr_lo
 
+       end do
       end do
 
     end associate
+
+  contains
+
+    !** Queue atom i for the low (add_lo) or high (add_hi) neighbor in dimension d
+    subroutine add_lo(i)
+      integer, intent(in) :: i
+      ns_lo = ns_lo + 1
+      idx_lo(off_lo+ns_lo, d) = i
+      slo(1,ns_lo) = mtk%rx(i);  slo(2,ns_lo) = mtk%ry(i);  slo(3,ns_lo) = mtk%rz(i)
+      gslo(ns_lo)  = mtk%AtomId(i)
+      ! Wrap coordinate if this face is the global periodic boundary
+      slo(d,ns_lo) = slo(d,ns_lo) + wrap_lo_off(d)
+    end subroutine add_lo
+
+    subroutine add_hi(i)
+      integer, intent(in) :: i
+      ns_hi = ns_hi + 1
+      idx_hi(off_hi+ns_hi, d) = i
+      shi(1,ns_hi) = mtk%rx(i);  shi(2,ns_hi) = mtk%ry(i);  shi(3,ns_hi) = mtk%rz(i)
+      gshi(ns_hi)  = mtk%AtomId(i)
+      ! Wrap coordinate if this face is the global periodic boundary
+      shi(d,ns_hi) = shi(d,ns_hi) + wrap_hi_off(d)
+    end subroutine add_hi
 
   end subroutine ghost_exchange
 
@@ -383,36 +417,41 @@ contains
   module subroutine ghost_update(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: d, i, k, slot, ierr
+    integer :: d, h, i, k, slot, ierr, off_lo, off_hi
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz)
 
       do d = 1, 3
-        do k = 1, ns_lo_sv(d)
-          i = idx_lo(k, d)
-          slo(1,k) = rx(i);  slo(2,k) = ry(i);  slo(3,k) = rz(i)
-          slo(d,k) = slo(d,k) + wrap_lo_off(d)
-        end do
-        do k = 1, ns_hi_sv(d)
-          i = idx_hi(k, d)
-          shi(1,k) = rx(i);  shi(2,k) = ry(i);  shi(3,k) = rz(i)
-          shi(d,k) = shi(d,k) + wrap_hi_off(d)
-        end do
+        off_lo = 0;  off_hi = 0
+        !** hops run in order: hop h forwards positions received in hop h-1
+        do h = 1, nhop(d)
+          do k = 1, ns_lo_sv(h,d)
+            i = idx_lo(off_lo+k, d)
+            slo(1,k) = rx(i);  slo(2,k) = ry(i);  slo(3,k) = rz(i)
+            slo(d,k) = slo(d,k) + wrap_lo_off(d)
+          end do
+          do k = 1, ns_hi_sv(h,d)
+            i = idx_hi(off_hi+k, d)
+            shi(1,k) = rx(i);  shi(2,k) = ry(i);  shi(3,k) = rz(i)
+            shi(d,k) = shi(d,k) + wrap_hi_off(d)
+          end do
+          off_lo = off_lo + ns_lo_sv(h,d);  off_hi = off_hi + ns_hi_sv(h,d)
 
-        call mpi_sendrecv(slo, 3*ns_lo_sv(d), MPI_REAL, face_neighbors(2*d-1), 130+d, &
-                          rhi, 3*nr_hi_sv(d), MPI_REAL, face_neighbors(2*d),   130+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(shi, 3*ns_hi_sv(d), MPI_REAL, face_neighbors(2*d),   140+d, &
-                          rlo, 3*nr_lo_sv(d), MPI_REAL, face_neighbors(2*d-1), 140+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+          call mpi_sendrecv(slo, 3*ns_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 130+d, &
+                            rhi, 3*nr_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   130+d, &
+                            CART_COMM, MPI_STATUS_IGNORE, ierr)
+          call mpi_sendrecv(shi, 3*ns_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   140+d, &
+                            rlo, 3*nr_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 140+d, &
+                            CART_COMM, MPI_STATUS_IGNORE, ierr)
 
-        do i = 1, nr_hi_sv(d)
-          slot = recv_hi_slot(d) + i - 1
-          rx(slot) = rhi(1,i);  ry(slot) = rhi(2,i);  rz(slot) = rhi(3,i)
-        end do
-        do i = 1, nr_lo_sv(d)
-          slot = recv_lo_slot(d) + i - 1
-          rx(slot) = rlo(1,i);  ry(slot) = rlo(2,i);  rz(slot) = rlo(3,i)
+          do i = 1, nr_hi_sv(h,d)
+            slot = recv_hi_slot(h,d) + i - 1
+            rx(slot) = rhi(1,i);  ry(slot) = rhi(2,i);  rz(slot) = rhi(3,i)
+          end do
+          do i = 1, nr_lo_sv(h,d)
+            slot = recv_lo_slot(h,d) + i - 1
+            rx(slot) = rlo(1,i);  ry(slot) = rlo(2,i);  rz(slot) = rlo(3,i)
+          end do
         end do
       end do
 

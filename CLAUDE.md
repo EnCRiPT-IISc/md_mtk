@@ -1,7 +1,7 @@
 # MD-MTK — MPI molecular dynamics code
 
 Fortran/C molecular dynamics code with 3D Cartesian MPI domain decomposition.
-Test system: CaCO3 in SPC/Fw water (~3000 atoms total), NVE ensemble.
+Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE ensemble.
 
 ## Build & run
 
@@ -30,7 +30,7 @@ diff sim.log benchmark/sim.log
 
 Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger than machine epsilon because the C pair kernels use `fast_exp_ps_512` (~4 ULP) for the Buckingham `exp(-r/rho)` and Ewald terms, which accumulates to ~0.017 kcal/mol across all pairs. Trajectory divergence after step 0 is expected (Lyapunov chaos) — check energy conservation, not trajectory identity.
 
-## MPI scaling (Apple M-series, shared memory, 2000 steps, ~3000 atoms)
+## MPI scaling (Apple M-series, shared memory, 2000 steps, 6050 atoms)
 
 | Ranks | Time (s) | Speedup | Efficiency |
 |-------|----------|---------|------------|
@@ -39,12 +39,11 @@ Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger 
 | 3     | 11.23    | 1.86×   | 61.9%      |
 | 4     | 9.77     | 2.13×   | 53.4%      |
 
-Efficiency drops at 3–4 ranks due to two factors:
+Efficiency drops at 3–4 ranks mainly because of the **small grain size**: ~1500 atoms/rank at 4 ranks, each carrying about 6 ghost atoms per local atom, so ghost-exchange and neighbor-list overhead is a large fraction of step time.
 
-1. **Small grain size**: ~750 atoms/rank at 4 ranks; MPI ghost-exchange and neighbor-list overhead becomes a non-trivial fraction of step time.
-2. **`MPI_Allgatherv` for `Qinv_full`**: reconstructing the full Kf³ real-space grid on every rank costs O(Kf³) data movement per step (~880 KB at Kf=38) regardless of nprocs. This is the remaining serial bottleneck in the distributed SPME. Eliminating it would require each rank to fetch only the Qinv values needed by its local atoms (targeted point-to-point or a local-slab overlap scheme).
+The table predates the targeted SPME grid transfer (see SPME section). The full-grid collectives it replaced (`MPI_Alltoallv` for spreading, `MPI_Iallgatherv` of `Qinv_full`) were *not* a significant cost on shared memory at Kf=40: removing them changed wall time by about 2% at 4 ranks and within noise at 2–3 ranks. Their cost grows as Kf³ and would matter more for larger boxes and on network interconnects.
 
-On a real cluster with network interconnects scaling at this atom count would be worse; both issues above become more acute when communication is not shared-memory.
+On a real cluster with network interconnects scaling at this atom count would be worse.
 
 ## Profiling (macOS)
 
@@ -85,8 +84,10 @@ Both defined in `consts.f90`.
 ### MPI domain decomposition (`mpi_domain.f90`)
 - 3D Cartesian grid; `dims` auto-set by `mpi_dims_create`.
 - Ghost extent = `rcut + neigh_skin` in each direction.
+- **Multi-hop ghost exchange**: a sub-domain may be thinner than the ghost extent. `nhop(d) = ceiling(rskin/width)` hops are done per dimension; hop h>1 forwards the ghosts received in hop h-1 that the next domain still needs. Setup aborts only if a sub-domain is not wider than `neigh_skin` (migration moves an atom at most one domain per rebuild).
 - Full rebuild path: `migrate_particles` → `ghost_exchange` → `build_atom_index_map` → `nlist%create`.
-- Non-rebuild path: `ghost_update` reuses saved send/recv metadata (`ns_lo_sv`, `ns_hi_sv`, `nr_lo_sv`, `nr_hi_sv`).
+- Non-rebuild path: `ghost_update` reuses saved send/recv metadata (`ns_lo_sv`, `ns_hi_sv`, `nr_lo_sv`, `nr_hi_sv`, indexed `(hop, dim)`) and replays the hops in order.
+- `domlo`/`domhi` (sub-domain bounds) are private module variables in `mtk_class.f90` so that both `mpi_domain` and `forces` can see them.
 - `local_index(gid)` / `ghost_index(gid)` — O(1) global-ID → local array index maps, rebuilt each step.
 
 ### RESPA integrator (`integrate.f90`)
@@ -97,13 +98,15 @@ Both defined in `consts.f90`.
 ### SPME electrostatics (`forces.f90`)
 - 4th-order B-spline charge spreading onto a `Kf×Kf×Kf` grid (Kf ≈ box/1.0, even).
 - **Distributed slab FFT via FFTW-MPI**: each rank owns `local_n0` contiguous z-planes of the grid.
-  - Each rank spreads local atoms to `Q_full(Kf,Kf,Kf)`.
-  - `MPI_Reduce_scatter` sums all ranks' `Q_full` and distributes z-slabs → `Q_slab(Kf,Kf,local_n0)`.
+  - Each rank spreads local atoms onto its own real-valued **brick** `Qbrick`: the part of the grid its atoms touch (sub-domain + 3 stencil planes below + an atom-drift margin), stored 1D with periodic local indexing (`brick_lo`, `brick_n`, `brick_stencil`).
+  - Brick → FFT layout: each rank sends every FFT rank only the brick cells that rank owns (`MPI_Isend`/`MPI_Irecv`, precomputed index lists `b_idx`/`f_idx`); owners sum into `Q_slab`.
   - `fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)` — distributed 3D forward FFT (internal all-to-all).
   - k-space energy: `fac * sum_kl PSI * |Qinv_slab|^2` accumulated locally, then `MPI_Allreduce`.
   - PSI multiply: `Qinv_slab = PSI * Qinv_slab`.
   - `fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)` — distributed backward FFT.
-  - `MPI_Allgatherv` reconstructs full `Qinv_full(Kf,Kf,Kf)` on all ranks for force interpolation.
+  - FFT layout → brick: the same lists in reverse return `real(Qinv_slab)` to each brick; non-blocking, overlapped with the self-energy and intramolecular loops. Force interpolation reads `Qbrick`.
+- The transfer lists are built once in `Initialize_spme4` by `brick_box_overlap` from each rank's brick and each rank's FFT box (`fft_box`). The FFT layout enters only through `fft_box`, so a pencil FFT would only need to fill that table differently.
+- The spreading loop aborts with an error if an atom's stencil falls outside the brick (atom drifted further than the margin `sqrt(0.5*neigh_skin) + half a grid spacing`, which mirrors the rebuild test in `nlist_update`).
 - PSI (influence function) computed only for each rank's k-slab in `Initialize_spme4`.
 - B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`).
 - Self-energy and intramolecular corrections accumulated into `ePot_self`, then `MPI_Allreduce`'d once.

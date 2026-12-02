@@ -42,7 +42,7 @@ contains
     call nlist%init(mtk)
 
     !** Initialize Ewald parameters and SPME 
-    call Initialize_spme4(mtk%box,mtk%rcut)
+    call Initialize_spme4(mtk%box,mtk%rcut,mtk%neigh_skin)
 
     !** velocities
     allocate(vx_g(mtk%NumberOfAtoms), vy_g(mtk%NumberOfAtoms), vz_g(mtk%NumberOfAtoms))

@@ -203,9 +203,9 @@ module mtk_class
       logical, dimension(:,:), intent(out) :: special_bond
     end subroutine build_bonded_list
 
-    module subroutine Initialize_spme4(box,rcut)
+    module subroutine Initialize_spme4(box,rcut,neigh_skin)
       implicit none
-      real(pr), intent(in) :: box,rcut
+      real(pr), intent(in) :: box,rcut,neigh_skin
     end subroutine Initialize_spme4
 
     module subroutine compute_forces_pair(mtk)
@@ -269,6 +269,8 @@ module mtk_class
 
   !** MPI variables
   integer, private :: myrank, nprocs, CART_COMM
+  !** Bounds of this rank's sub-domain (set in setup_mpi_domain; also used by SPME)
+  real(pr), dimension(3), private :: domlo, domhi
 
 contains
   subroutine get_energy(mtk,pe,ke)
