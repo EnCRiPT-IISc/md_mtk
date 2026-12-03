@@ -93,7 +93,7 @@ contains
     integer :: j, iy, iz, ixlo, ixhi
     integer :: inx, iny, inz
     integer :: atm, atm1, atm2
-    integer :: nc, ncell_tot, c, row, ntot
+    integer :: nc, ncell_tot, c, row, ntot, id1, ne
     real(pr) :: x1, y1, z1, lo, dmin, dz2, dyz2, xr, tol
     integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
     real(pr) :: rxij, ryij, rzij, rijsq
@@ -115,7 +115,7 @@ contains
       cstart       => nlist%cstart,       cfill        => nlist%cfill,        &
       ccell        => nlist%ccell,        cidx         => nlist%cidx,         &
       cx => nlist%cx, cy => nlist%cy,     cz           => nlist%cz,           &
-      special_bond => nlist%special_bond,                                      &
+      nexcl        => nlist%nexcl,        excl         => nlist%excl,         &
       dx => nlist%dx, dy => nlist%dy,     dz           => nlist%dz,           &
       rx => mtk%rx,   ry => mtk%ry,       rz           => mtk%rz,             &
       AtomId       => mtk%AtomId,         AtomType     => mtk%AtomType,       &
@@ -172,7 +172,9 @@ contains
         inx=max(0,min(floor((x1+boxh)/cell),ncells-1))
         iny=max(0,min(floor((y1+boxh)/cell),ncells-1))
         inz=max(0,min(floor((z1+boxh)/cell),ncells-1))
-        type1=AtomType(AtomId(atm1))   !** hoist: constant for entire inner loop
+        id1=AtomId(atm1)
+        ne=nexcl(id1)
+        type1=AtomType(id1)   !** hoist: constant for entire inner loop
 
         k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_mw=0;
         do iz=inz-2,inz+2
@@ -203,7 +205,10 @@ contains
               rzij=z1-cz(j)
               rijsq=rxij**2+ryij**2+rzij**2
               if(rijsq < rskinsq)then
-                if(special_bond(AtomId(atm1),AtomId(atm2)))cycle
+                !** skip bonded partners (1-2, 1-3, 1-4) of atm1
+                if(ne > 0)then
+                  if(any(excl(1:ne,id1) == AtomId(atm2)))cycle
+                end if
                 type2=AtomType(AtomId(atm2))
                 select case (PairPotential%pair_type_idx(type1,type2))
                 case (PAIR_LJ)

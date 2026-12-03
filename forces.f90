@@ -216,9 +216,11 @@ contains
   end subroutine check_bonded_ghosts
 
   !=============================================================================================================
-  module subroutine build_bonded_list(config_file,special_bond)
+  module subroutine build_bonded_list(config_file,n_atoms,nexcl,excl)
     character(len=*), intent(in) :: config_file
-    logical, dimension(:,:), intent(out) :: special_bond
+    integer, intent(in) :: n_atoms
+    integer, dimension(:), allocatable, intent(out) :: nexcl
+    integer, dimension(:,:), allocatable, intent(out) :: excl
 
     type(json_file) :: json
     type(json_core) :: jCore
@@ -228,7 +230,7 @@ contains
     integer :: i, j, k
     integer :: atm1, atm2
 
-    integer :: n_entries, ntypes, n_atoms
+    integer :: n_entries, ntypes, pass
     integer, dimension(:), allocatable :: i_vec 
     integer, dimension(:,:), allocatable :: i_mat
 
@@ -331,52 +333,81 @@ contains
 
     call json%destroy()
 
-    special_bond=.false.
-    if(allocated(Bond))then
-      do k=1,size(Bond)
-        do j=1,Bond(k)%Total
-          atm1=Bond(k)%AtomNumber(1,j)
-          atm2=Bond(k)%AtomNumber(2,j)
-          special_bond(atm1,atm2)=.true.
-          special_bond(atm2,atm1)=.true.
+    !** Excluded pairs: both atoms of a bond, the end atoms of an angle and the end atoms
+    !** of a dihedral. Pass 1 counts entries per atom (duplicates included) to size excl;
+    !** pass 2 fills the lists, sorted and without duplicates.
+    allocate(nexcl(n_atoms))
+    do pass=1,2
+      nexcl=0
+      if(allocated(Bond))then
+        do k=1,size(Bond)
+          do j=1,Bond(k)%Total
+            call add_pair(Bond(k)%AtomNumber(1,j),Bond(k)%AtomNumber(2,j))
+          end do
         end do
-      end do
-    end if
-
-    if(allocated(Angle))then
-      do k=1,size(Angle)
-        do j=1,Angle(k)%Total
-          atm1=Angle(k)%AtomNumber(1,j)
-          atm2=Angle(k)%AtomNumber(3,j)
-          special_bond(atm1,atm2)=.true.
-          special_bond(atm2,atm1)=.true.
+      end if
+      if(allocated(Angle))then
+        do k=1,size(Angle)
+          do j=1,Angle(k)%Total
+            call add_pair(Angle(k)%AtomNumber(1,j),Angle(k)%AtomNumber(3,j))
+          end do
         end do
-      end do
-    end if
-
-    if(allocated(Dihedral))then
-      do k=1,size(Dihedral)
-        do j=1,Dihedral(k)%Total
-          atm1=Dihedral(k)%AtomNumber(1,j)
-          atm2=Dihedral(k)%AtomNumber(4,j)
-          special_bond(atm1,atm2)=.true.
-          special_bond(atm2,atm1)=.true.
+      end if
+      if(allocated(Dihedral))then
+        do k=1,size(Dihedral)
+          do j=1,Dihedral(k)%Total
+            call add_pair(Dihedral(k)%AtomNumber(1,j),Dihedral(k)%AtomNumber(4,j))
+          end do
         end do
-      end do
-    end if
+      end if
+      if(pass == 1)then
+        allocate(excl(max(1,maxval(nexcl)),n_atoms))
+        excl=0
+      end if
+    end do
 
-    n_entries=count(special_bond)/2
-    n_atoms=size(special_bond,1)
+    !** Unique pairs (i<j), ordered by i then j, for the SPME intramolecular correction
+    n_entries=sum(nexcl)/2
     allocate(SpecialBondList(2,n_entries))
     k=0
     do i=1,n_atoms
-      do j=i+1,n_atoms
-        if(special_bond(i,j))then
+      do j=1,nexcl(i)
+        if(excl(j,i) > i)then
           k=k+1
-          SpecialBondList(:,k)=(/i, j/)
+          SpecialBondList(:,k)=(/i, excl(j,i)/)
         end if
       end do
     end do
+
+  contains
+
+    subroutine add_pair(a1,a2)
+      integer, intent(in) :: a1, a2
+      if(pass == 1)then
+        nexcl(a1)=nexcl(a1)+1
+        nexcl(a2)=nexcl(a2)+1
+      else
+        call insert(a1,a2)
+        call insert(a2,a1)
+      end if
+    end subroutine add_pair
+
+    !** Insert partner b into the sorted list of atom a unless it is already there
+    subroutine insert(a,b)
+      integer, intent(in) :: a, b
+      integer :: m, pos
+      pos=nexcl(a)+1
+      do m=1,nexcl(a)
+        if(excl(m,a) == b)return
+        if(excl(m,a) > b)then
+          pos=m
+          exit
+        end if
+      end do
+      excl(pos+1:nexcl(a)+1,a)=excl(pos:nexcl(a),a)
+      excl(pos,a)=b
+      nexcl(a)=nexcl(a)+1
+    end subroutine insert
 
   end subroutine build_bonded_list
 

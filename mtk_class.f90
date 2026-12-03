@@ -94,7 +94,10 @@ module mtk_class
     integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_mw,list_sw2
     real(pr), dimension(:), allocatable :: dx,dy,dz
 
-    logical, dimension(:,:), allocatable :: special_bond
+    !** Pairs excluded from the neighbor lists (1-2, 1-3 and 1-4 bonded partners), by
+    !** global atom ID: atom g is excluded from excl(1:nexcl(g),g), sorted ascending
+    integer, dimension(:), allocatable :: nexcl
+    integer, dimension(:,:), allocatable :: excl
   contains
     procedure, private :: init=>nlist_init
     procedure, private :: create=>nlist_create
@@ -116,11 +119,10 @@ module mtk_class
       character(len=:), intent(out), allocatable :: config_file
     end subroutine read_input
 
-    module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g,special_bond)
+    module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g)
       class(mtk_object), intent(inout) :: mtk
       character(len=*), intent(in) :: config_file
       real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
-      logical, dimension(:,:), intent(out), allocatable :: special_bond
     end subroutine read_config
 
     module subroutine write_config(mtk, filename)
@@ -213,9 +215,11 @@ module mtk_class
       class(mtk_object), intent(in) :: mtk
     end subroutine check_bonded_ghosts
 
-    module subroutine build_bonded_list(config_file,special_bond)
+    module subroutine build_bonded_list(config_file,n_atoms,nexcl,excl)
       character(len=*), intent(in) :: config_file
-      logical, dimension(:,:), intent(out) :: special_bond
+      integer, intent(in) :: n_atoms
+      integer, dimension(:), allocatable, intent(out) :: nexcl
+      integer, dimension(:,:), allocatable, intent(out) :: excl
     end subroutine build_bonded_list
 
     module subroutine Initialize_spme4(box,rcut,neigh_skin)

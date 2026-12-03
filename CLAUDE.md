@@ -81,6 +81,8 @@ Both defined in `consts.f90`.
 | `utils.f90` | General utilities |
 | `fftw3_mod.f90` | Thin FFTW3 Fortran wrapper |
 
+Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-atom exclusion lists `nlist%excl(1:nexcl(gid),gid)` (global IDs, sorted, built in `build_bonded_list`). `SpecialBondList` (unique pairs, used by the SPME intramolecular correction) is derived from them.
+
 ### MPI domain decomposition (`mpi_domain.f90`)
 - 3D Cartesian grid; `dims` auto-set by `mpi_dims_create`.
 - Ghost extent = `rcut + neigh_skin` in each direction.

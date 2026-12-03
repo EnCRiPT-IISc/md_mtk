@@ -29,8 +29,8 @@ contains
 
     !** Configuration
     !** read positions, bonded atoms list and special bond list
-    call mtk%read_config(config_file,rx_g,ry_g,rz_g,nlist%special_bond)
-    call build_bonded_list(config_file,nlist%special_bond)
+    call mtk%read_config(config_file,rx_g,ry_g,rz_g)
+    call build_bonded_list(config_file,mtk%NumberOfAtoms,nlist%nexcl,nlist%excl)
 
     !** Set up domain decomposition
     call setup_mpi_domain(mtk,MPI_Communicator)
@@ -40,7 +40,7 @@ contains
     call build_atom_index_map(mtk)
     call check_bonded_ghosts(mtk)
 
-    !** Initialize neighbor list (build special_bonds)
+    !** Initialize neighbor list
     call nlist%init(mtk)
 
     !** Initialize Ewald parameters and SPME 
@@ -182,11 +182,10 @@ contains
   end subroutine read_input
 
   !=============================================================================================================
-  module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g,special_bond)
+  module subroutine read_config(mtk,config_file,rx_g,ry_g,rz_g)
     class(mtk_object), intent(inout) :: mtk
     character(len=*), intent(in) :: config_file
     real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
-    logical, dimension(:,:), intent(out), allocatable :: special_bond
 
     type(json_file) :: json
     type(json_core) :: jCore
@@ -220,7 +219,6 @@ contains
     allocate(mtk%AtomType(mtk%NumberOfAtoms))
     allocate(mtk%AtomId_g, mtk%local_index, mtk%ghost_index, mold=mtk%AtomType)
     allocate(rx_g(mtk%NumberOfAtoms), ry_g(mtk%NumberOfAtoms), rz_g(mtk%NumberOfAtoms))
-    allocate(special_bond(mtk%NumberOfAtoms,mtk%NumberOfAtoms))
 
     do i=1,mtk%NumberOfAtoms
       mtk%AtomType(i)=nint(r_mat(1,i))
