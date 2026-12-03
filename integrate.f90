@@ -78,7 +78,14 @@ contains
           nlist%dx(1:nlocal)=nlist%dx(1:nlocal)+(rx(1:nlocal)-rx_old)
           nlist%dy(1:nlocal)=nlist%dy(1:nlocal)+(ry(1:nlocal)-ry_old)
           nlist%dz(1:nlocal)=nlist%dz(1:nlocal)+(rz(1:nlocal)-rz_old)
-          call nlist%update(mtk)
+          !** The rebuild test (scan + MPI_Allreduce) is needed only when non-bonded
+          !** forces are due; bonded-only iterations refresh only the ghosts that
+          !** bonded forces can reach (within rbond of the sub-domain).
+          if(mod(iter_r,respa(5))==0 .or. mod(iter_r,respa(6))==0)then
+            call nlist%update(mtk)
+          else
+            call ghost_update_bonded(mtk)
+          end if
 
           !** Compute forces
           if(mod(iter_r,respa(1))==0)call mtk%compute_forces_bond

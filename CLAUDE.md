@@ -87,6 +87,10 @@ Both defined in `consts.f90`.
 - **Multi-hop ghost exchange**: a sub-domain may be thinner than the ghost extent. `nhop(d) = ceiling(rskin/width)` hops are done per dimension; hop h>1 forwards the ghosts received in hop h-1 that the next domain still needs. Setup aborts only if a sub-domain is not wider than `neigh_skin` (migration moves an atom at most one domain per rebuild).
 - Full rebuild path: `migrate_particles` → `ghost_exchange` → `build_atom_index_map` → `nlist%create`.
 - Non-rebuild path: `ghost_update` reuses saved send/recv metadata (`ns_lo_sv`, `ns_hi_sv`, `nr_lo_sv`, `nr_hi_sv`, indexed `(hop, dim)`) and replays the hops in order.
+- **Rebuild test only when non-bonded forces are due** (`integrate.f90`): `nlist%update` (drift scan + `MPI_Allreduce`, then rebuild or `ghost_update`) runs on RESPA iterations where pair or SPME is computed. Bonded-only iterations call `ghost_update_bonded`, which refreshes only the "fresh" ghosts: those within `rbond` of the sub-domain (about 22% of ghosts for SPC/Fw at 4 ranks). All other ghost positions are stale until the next full update.
+  - `rbond` = largest distance between two atoms of one bonded term in the starting configuration + `neigh_skin` (`set_bonded_ghost_range`).
+  - `ghost_exchange` builds the short lists (`bidx_*`, `bslot_*`, `ghost_fresh`); `check_bonded_ghosts` aborts at a rebuild if a bonded partner of a local atom is not a fresh ghost.
+  - `ghost_index` prefers a fresh image when an atom has several ghost images on a rank.
 - `domlo`/`domhi` (sub-domain bounds) are private module variables in `mtk_class.f90` so that both `mpi_domain` and `forces` can see them.
 - `local_index(gid)` / `ghost_index(gid)` — O(1) global-ID → local array index maps, rebuilt each step.
 

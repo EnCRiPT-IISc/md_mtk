@@ -85,7 +85,9 @@ module mtk_class
     !** cell list
     integer :: ncells
     real(pr) :: cell
-    integer, allocatable :: clist(:,:,:,:), clist_total(:,:,:)
+    !** atoms sorted by cell (x fastest): cell c holds sorted slots cstart(c)+1..cstart(c+1)
+    integer, allocatable :: cstart(:), cfill(:), ccell(:), cidx(:)
+    real(pr), allocatable :: cx(:), cy(:), cz(:)
 
     real(pr) :: neigh_skin, rskin, rskinsq
     integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_mw,Total_sw2
@@ -198,6 +200,19 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine build_atom_index_map
 
+    module subroutine ghost_update_bonded(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine ghost_update_bonded
+
+    module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    end subroutine set_bonded_ghost_range
+
+    module subroutine check_bonded_ghosts(mtk)
+      class(mtk_object), intent(in) :: mtk
+    end subroutine check_bonded_ghosts
+
     module subroutine build_bonded_list(config_file,special_bond)
       character(len=*), intent(in) :: config_file
       logical, dimension(:,:), intent(out) :: special_bond
@@ -271,6 +286,11 @@ module mtk_class
   integer, private :: myrank, nprocs, CART_COMM
   !** Bounds of this rank's sub-domain (set in setup_mpi_domain; also used by SPME)
   real(pr), dimension(3), private :: domlo, domhi
+  !** Bonded-only ghost update: ghosts within rbond of the sub-domain are "fresh", i.e.
+  !** their positions are refreshed on iterations where only bonded forces are computed.
+  !** rbond is set by set_bonded_ghost_range; ghost_fresh is filled by ghost_exchange.
+  real(pr), private :: rbond=huge(1._pr)
+  logical, dimension(:), allocatable, private :: ghost_fresh
 
 contains
   subroutine get_energy(mtk,pe,ke)

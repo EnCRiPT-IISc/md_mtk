@@ -11,7 +11,7 @@ contains
     type(mtk_object), intent(inout) :: mtk
 
     integer :: max_buf, local_n
-    real(pr) :: neigh_vol, cell_vol
+    real(pr) :: neigh_vol
 
     associate(rskin=>nlist%rskin, rskinsq=>nlist%rskinsq, neigh_skin=>nlist%neigh_skin, &
       cell=>nlist%cell, ncells=>nlist%ncells)
@@ -23,14 +23,14 @@ contains
       ncells=int(mtk%box/cell)
       cell=mtk%box/real(ncells,pr)
 
-      cell_vol=cell**3
-      max_buf=2*(mtk%density*cell_vol)
-      allocate(nlist%clist(max_buf,-2:ncells+1,-2:ncells+1,-2:ncells+1), &
-                 nlist%clist_total(-2:ncells+1,-2:ncells+1,-2:ncells+1))
+      !** cells -2..ncells+1 per dimension (two ghost layers on each side)
+      local_n=size(mtk%rx)
+      allocate(nlist%cstart(0:(ncells+4)**3), nlist%cfill(0:(ncells+4)**3-1), &
+               nlist%ccell(local_n), nlist%cidx(local_n), &
+               nlist%cx(local_n), nlist%cy(local_n), nlist%cz(local_n))
 
       neigh_vol=(4._pr/3._pr*PI*rskin**3)
       max_buf=2*int(mtk%density*neigh_vol)
-      local_n=size(mtk%rx)
 
       !** lj
       if(any(PairPotential%pair_style == 'lj'))then
@@ -90,9 +90,11 @@ contains
     class(neighbor_list), intent(inout) :: nlist
     type(mtk_object), intent(inout) :: mtk
 
-    integer :: i, ix, iy, iz
+    integer :: j, iy, iz, ixlo, ixhi
     integer :: inx, iny, inz
     integer :: atm, atm1, atm2
+    integer :: nc, ncell_tot, c, row, ntot
+    real(pr) :: x1, y1, z1, lo, dmin, dz2, dyz2, xr, tol
     integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
     real(pr) :: rxij, ryij, rzij, rijsq
     integer :: type1, type2
@@ -110,7 +112,9 @@ contains
     associate( &
       cell         => nlist%cell,         ncells       => nlist%ncells,       &
       rskinsq      => nlist%rskinsq,                                           &
-      clist        => nlist%clist,        clist_total  => nlist%clist_total,  &
+      cstart       => nlist%cstart,       cfill        => nlist%cfill,        &
+      ccell        => nlist%ccell,        cidx         => nlist%cidx,         &
+      cx => nlist%cx, cy => nlist%cy,     cz           => nlist%cz,           &
       special_bond => nlist%special_bond,                                      &
       dx => nlist%dx, dy => nlist%dy,     dz           => nlist%dz,           &
       rx => mtk%rx,   ry => mtk%ry,       rz           => mtk%rz,             &
@@ -118,76 +122,113 @@ contains
       nlocal       => mtk%nlocal,         nghosts      => mtk%nghosts,        &
       boxh         => mtk%boxh)
 
-      !** build cell list
-      clist_total=0
+      !** build cell list: counting sort of local+ghost atoms by cell. The sort is
+      !** stable, so atoms inside a cell stay in index order (locals, then ghosts).
+      nc=ncells+4
+      ncell_tot=nc**3
+      ntot=nlocal+nghosts
+      cstart=0
       do atm=1,nlocal
         inx=max(0,min(floor((rx(atm)+boxh)/cell),ncells-1))
         iny=max(0,min(floor((ry(atm)+boxh)/cell),ncells-1))
         inz=max(0,min(floor((rz(atm)+boxh)/cell),ncells-1))
-        clist_total(inx,iny,inz)=clist_total(inx,iny,inz)+1
-        clist(clist_total(inx,iny,inz),inx,iny,inz)=atm
+        c=(inx+2)+nc*((iny+2)+nc*(inz+2))
+        ccell(atm)=c
+        cstart(c+1)=cstart(c+1)+1
       end do
-      do atm=nlocal+1,nlocal+nghosts
+      do atm=nlocal+1,ntot
         inx=max(-2,min(floor((rx(atm)+boxh)/cell),ncells+1))
         iny=max(-2,min(floor((ry(atm)+boxh)/cell),ncells+1))
         inz=max(-2,min(floor((rz(atm)+boxh)/cell),ncells+1))
-        clist_total(inx,iny,inz)=clist_total(inx,iny,inz)+1
-        clist(clist_total(inx,iny,inz),inx,iny,inz)=atm
+        c=(inx+2)+nc*((iny+2)+nc*(inz+2))
+        ccell(atm)=c
+        cstart(c+1)=cstart(c+1)+1
+      end do
+      do c=1,ncell_tot
+        cstart(c)=cstart(c)+cstart(c-1)
+      end do
+      cfill=cstart(0:ncell_tot-1)
+      do atm=1,ntot
+        c=ccell(atm)
+        cfill(c)=cfill(c)+1
+        j=cfill(c)
+        cidx(j)=atm
+        cx(j)=rx(atm)
+        cy(j)=ry(atm)
+        cz(j)=rz(atm)
       end do
 
       !** build neighbor list (local atoms only)
-      if(has_lj)      nlist%list_lj=0
-      if(has_lj_mdf)  nlist%list_lj_mdf=0
-      if(has_buck)    nlist%list_buck=0
-      if(has_buck_mdf)nlist%list_buck_mdf=0
-      if(has_coul)    nlist%list_coul=0
-      if(has_sw2)     nlist%list_sw2=0
-      if(has_mw)      nlist%list_mw=0
+      !** list_* entries beyond Total_*(atm) are stale and never read, so the
+      !** lists are not zeroed here.
+      !** For each local atom the 5x5 rows of cells around it are scanned. A row whose
+      !** cells are all further than rskin in y,z is skipped, and the x range of a row
+      !** is cut to the cells the cutoff sphere can reach. Cells of a row are contiguous
+      !** in the sorted arrays, so each row is one sweep. tol guards against rounding;
+      !** the atom's own row and cell are always kept because binning clamps positions.
+      tol=1.e-3_pr*cell
       do atm1=1,nlocal
-        inx=max(0,min(floor((rx(atm1)+boxh)/cell),ncells-1))
-        iny=max(0,min(floor((ry(atm1)+boxh)/cell),ncells-1))
-        inz=max(0,min(floor((rz(atm1)+boxh)/cell),ncells-1))
+        x1=rx(atm1); y1=ry(atm1); z1=rz(atm1)
+        inx=max(0,min(floor((x1+boxh)/cell),ncells-1))
+        iny=max(0,min(floor((y1+boxh)/cell),ncells-1))
+        inz=max(0,min(floor((z1+boxh)/cell),ncells-1))
         type1=AtomType(AtomId(atm1))   !** hoist: constant for entire inner loop
 
         k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_mw=0;
         do iz=inz-2,inz+2
+          dz2=0._pr
+          if(iz /= inz)then
+            lo=real(iz,pr)*cell-boxh
+            dmin=max(0._pr,lo-z1-tol,z1-(lo+cell)-tol)
+            dz2=dmin**2
+            if(dz2 > rskinsq)cycle
+          end if
           do iy=iny-2,iny+2
-            do ix=inx-2,inx+2
-              do i=1,clist_total(ix,iy,iz)
-                atm2=clist(i,ix,iy,iz)
-                if(atm2 <= atm1)cycle
+            dyz2=dz2
+            if(iy /= iny)then
+              lo=real(iy,pr)*cell-boxh
+              dmin=max(0._pr,lo-y1-tol,y1-(lo+cell)-tol)
+              dyz2=dz2+dmin**2
+              if(dyz2 > rskinsq)cycle
+            end if
+            xr=sqrt(rskinsq-dyz2)+tol
+            ixlo=min(inx,max(inx-2,floor((x1-xr+boxh)/cell)))
+            ixhi=max(inx,min(inx+2,floor((x1+xr+boxh)/cell)))
+            row=2+nc*((iy+2)+nc*(iz+2))
+            do j=cstart(row+ixlo)+1,cstart(row+ixhi+1)
+              atm2=cidx(j)
+              if(atm2 <= atm1)cycle
+              rxij=x1-cx(j)
+              ryij=y1-cy(j)
+              rzij=z1-cz(j)
+              rijsq=rxij**2+ryij**2+rzij**2
+              if(rijsq < rskinsq)then
                 if(special_bond(AtomId(atm1),AtomId(atm2)))cycle
-                rxij=rx(atm1)-rx(atm2)
-                ryij=ry(atm1)-ry(atm2)
-                rzij=rz(atm1)-rz(atm2)
-                rijsq=rxij**2+ryij**2+rzij**2
-                if(rijsq < rskinsq)then
-                  type2=AtomType(AtomId(atm2))
-                  select case (PairPotential%pair_type_idx(type1,type2))
-                  case (PAIR_LJ)
-                    k_lj=k_lj+1
-                    nlist%list_lj(k_lj,atm1)=atm2
-                  case (PAIR_LJ_MDF)
-                    k_lj_mdf=k_lj_mdf+1
-                    nlist%list_lj_mdf(k_lj_mdf,atm1)=atm2
-                  case (PAIR_BUCK)
-                    k_buck=k_buck+1
-                    nlist%list_buck(k_buck,atm1)=atm2
-                  case (PAIR_BUCK_MDF)
-                    k_buck_mdf=k_buck_mdf+1
-                    nlist%list_buck_mdf(k_buck_mdf,atm1)=atm2
-                  case (PAIR_COUL)
-                    k_coul=k_coul+1
-                    nlist%list_coul(k_coul,atm1)=atm2
-                  case (PAIR_SW2)
-                    k_sw2=k_sw2+1
-                    nlist%list_sw2(k_sw2,atm1)=atm2
-                  case (PAIR_MW)
-                    k_mw=k_mw+1
-                    nlist%list_mw(k_mw,atm1)=atm2
-                  end select
-                end if
-              end do
+                type2=AtomType(AtomId(atm2))
+                select case (PairPotential%pair_type_idx(type1,type2))
+                case (PAIR_LJ)
+                  k_lj=k_lj+1
+                  nlist%list_lj(k_lj,atm1)=atm2
+                case (PAIR_LJ_MDF)
+                  k_lj_mdf=k_lj_mdf+1
+                  nlist%list_lj_mdf(k_lj_mdf,atm1)=atm2
+                case (PAIR_BUCK)
+                  k_buck=k_buck+1
+                  nlist%list_buck(k_buck,atm1)=atm2
+                case (PAIR_BUCK_MDF)
+                  k_buck_mdf=k_buck_mdf+1
+                  nlist%list_buck_mdf(k_buck_mdf,atm1)=atm2
+                case (PAIR_COUL)
+                  k_coul=k_coul+1
+                  nlist%list_coul(k_coul,atm1)=atm2
+                case (PAIR_SW2)
+                  k_sw2=k_sw2+1
+                  nlist%list_sw2(k_sw2,atm1)=atm2
+                case (PAIR_MW)
+                  k_mw=k_mw+1
+                  nlist%list_mw(k_mw,atm1)=atm2
+                end select
+              end if
             end do
           end do
         end do
@@ -227,6 +268,7 @@ contains
       call mtk%migrate_particles
       call mtk%ghost_exchange
       call mtk%build_atom_index_map
+      call check_bonded_ghosts(mtk)
       call nlist%create(mtk)
     else
       call ghost_update(mtk)

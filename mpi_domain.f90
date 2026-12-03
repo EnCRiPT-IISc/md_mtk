@@ -30,6 +30,16 @@ submodule(mtk_class) mpi_domain
   ! Send-index lists, one per dimension, concatenated over hops
   integer, dimension(:,:), allocatable  :: idx_lo, idx_hi
 
+  ! Bonded-only ghost update (ghost_update_bonded): the subset of each hop's send list
+  ! that lies within rbond of the face and is itself fresh. Indexed like the full lists.
+  !   nsb_*_sv / nrb_*_sv : send / receive counts per (hop, dim)
+  !   bidx_lo, bidx_hi    : atoms to send, one list per dimension, concatenated over hops
+  !   bslot_hi, bslot_lo  : slots the received positions go to, same layout
+  !   kslo..krhi          : positions of the subset inside the full hop message
+  integer, dimension(:,:), allocatable :: nsb_lo_sv, nsb_hi_sv, nrb_lo_sv, nrb_hi_sv
+  integer, dimension(:,:), allocatable :: bidx_lo, bidx_hi, bslot_lo, bslot_hi
+  integer, dimension(:), allocatable :: kslo, kshi, krlo, krhi
+
 contains
 
   !---------------------------------------------------------------------------
@@ -104,6 +114,10 @@ contains
       allocate(slo(3,max_buf), shi(3,max_buf), rlo(3,max_buf), rhi(3,max_buf))
       allocate(gslo(max_buf), gshi(max_buf), grlo(max_buf), grhi(max_buf))
       allocate(idx_lo(max_buf*nhop_max,3), idx_hi(max_buf*nhop_max,3))
+      allocate(nsb_lo_sv(nhop_max,3), nsb_hi_sv(nhop_max,3), nrb_lo_sv(nhop_max,3), nrb_hi_sv(nhop_max,3))
+      allocate(bidx_lo(max_buf*nhop_max,3), bidx_hi(max_buf*nhop_max,3))
+      allocate(bslot_lo(max_buf*nhop_max,3), bslot_hi(max_buf*nhop_max,3))
+      allocate(kslo(max_buf), kshi(max_buf), krlo(max_buf), krhi(max_buf))
       migrate_vol=maxval((/(domhi(1)-domlo(1))*(domhi(2)-domlo(2)),&
                    (domhi(1)-domlo(1))*(domhi(3)-domlo(3)),&
                    (domhi(2)-domlo(2))*(domhi(3)-domlo(3))/))*neigh_skin
@@ -212,9 +226,14 @@ contains
 
     integer :: d, h, i, ns_lo, ns_hi, nr_lo, nr_hi, ierr, ntotal
     integer :: off_lo, off_hi
-    real(pr) :: rskin
+    integer :: nb_lo, nb_hi, nrb_lo, nrb_hi, offb_lo, offb_hi, offr_lo, offr_hi, slot
+    real(pr) :: rskin, rb
 
     rskin=mtk%rcut+mtk%neigh_skin
+    !** depth of the shell refreshed by ghost_update_bonded
+    rb=min(rbond,rskin)
+    if(.not. allocated(ghost_fresh))allocate(ghost_fresh(size(mtk%rx)))
+    ghost_fresh(1:mtk%nlocal)=.true.
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomId=>mtk%AtomId, &
       nlocal=>mtk%nlocal, nghosts=>mtk%nghosts)
 
@@ -227,8 +246,10 @@ contains
         !** offsets of the current hop in the per-dimension send-index lists
         off_lo = 0;  off_hi = 0
         nr_lo  = 0;  nr_hi  = 0
+        offb_lo = 0;  offb_hi = 0;  offr_lo = 0;  offr_hi = 0
        do h = 1, nhop(d)
         ns_lo = 0;  ns_hi = 0
+        nb_lo = 0;  nb_hi = 0
         if (h == 1) then
           !** first hop: everything present at the start of this dimension
           !** (local atoms and ghosts received in earlier dimensions)
@@ -275,6 +296,36 @@ contains
                           grlo, nr_lo, MPI_INTEGER, face_neighbors(2*d-1), 60+d, &
                           CART_COMM, MPI_STATUS_IGNORE, ierr)
 
+        ! Exchange the bonded-only subsets: which entries of the messages above
+        ! will be refreshed by ghost_update_bonded
+        call mpi_sendrecv(nb_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 150+d, &
+                          nrb_hi, 1, MPI_INTEGER, face_neighbors(2*d),  150+d, &
+                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call mpi_sendrecv(nb_hi, 1, MPI_INTEGER, face_neighbors(2*d),   160+d, &
+                          nrb_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 160+d, &
+                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call mpi_sendrecv(kslo, nb_lo, MPI_INTEGER, face_neighbors(2*d-1), 170+d, &
+                          krhi, nrb_hi, MPI_INTEGER, face_neighbors(2*d),  170+d, &
+                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call mpi_sendrecv(kshi, nb_hi, MPI_INTEGER, face_neighbors(2*d),   180+d, &
+                          krlo, nrb_lo, MPI_INTEGER, face_neighbors(2*d-1), 180+d, &
+                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        nsb_lo_sv(h,d) = nb_lo;   nsb_hi_sv(h,d) = nb_hi
+        nrb_lo_sv(h,d) = nrb_lo;  nrb_hi_sv(h,d) = nrb_hi
+        ghost_fresh(ntotal+1:ntotal+nr_hi+nr_lo) = .false.
+        do i = 1, nrb_hi
+          slot = ntotal + krhi(i)
+          bslot_hi(offr_hi+i, d) = slot
+          ghost_fresh(slot) = .true.
+        end do
+        do i = 1, nrb_lo
+          slot = ntotal + nr_hi + krlo(i)
+          bslot_lo(offr_lo+i, d) = slot
+          ghost_fresh(slot) = .true.
+        end do
+        offb_lo = offb_lo + nb_lo;   offb_hi = offb_hi + nb_hi
+        offr_lo = offr_lo + nrb_lo;  offr_hi = offr_hi + nrb_hi
+
         ! Append received ghosts
         recv_hi_slot(h,d) = ntotal + 1
         do i = 1, nr_hi
@@ -307,6 +358,14 @@ contains
       gslo(ns_lo)  = mtk%AtomId(i)
       ! Wrap coordinate if this face is the global periodic boundary
       slo(d,ns_lo) = slo(d,ns_lo) + wrap_lo_off(d)
+      ! Bonded-only subset: fresh here and within rb of the face
+      if (ghost_fresh(i)) then
+        if (get_coord(mtk%rx,mtk%ry,mtk%rz,i,d) < domlo(d) + rb) then
+          nb_lo = nb_lo + 1
+          kslo(nb_lo) = ns_lo
+          bidx_lo(offb_lo+nb_lo, d) = i
+        end if
+      end if
     end subroutine add_lo
 
     subroutine add_hi(i)
@@ -317,6 +376,13 @@ contains
       gshi(ns_hi)  = mtk%AtomId(i)
       ! Wrap coordinate if this face is the global periodic boundary
       shi(d,ns_hi) = shi(d,ns_hi) + wrap_hi_off(d)
+      if (ghost_fresh(i)) then
+        if (get_coord(mtk%rx,mtk%ry,mtk%rz,i,d) > domhi(d) - rb) then
+          nb_hi = nb_hi + 1
+          kshi(nb_hi) = ns_hi
+          bidx_hi(offb_hi+nb_hi, d) = i
+        end if
+      end if
     end subroutine add_hi
 
   end subroutine ghost_exchange
@@ -460,6 +526,57 @@ contains
   end subroutine ghost_update
 
   !---------------------------------------------------------------------------
+  ! Ghost position refresh for iterations where only bonded forces are computed.
+  ! Same hop sequence as ghost_update, but only the ghosts within rbond of the
+  ! sub-domain (the "fresh" ghosts) are sent. All other ghost positions stay as
+  ! they were at the last full update and must not be used until the next one.
+  !---------------------------------------------------------------------------
+  module subroutine ghost_update_bonded(mtk)
+    class(mtk_object), intent(inout) :: mtk
+
+    integer :: d, h, i, k, slot, ierr, ob_lo, ob_hi, or_lo, or_hi
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz)
+
+      do d = 1, 3
+        ob_lo = 0;  ob_hi = 0;  or_lo = 0;  or_hi = 0
+        do h = 1, nhop(d)
+          do k = 1, nsb_lo_sv(h,d)
+            i = bidx_lo(ob_lo+k, d)
+            slo(1,k) = rx(i);  slo(2,k) = ry(i);  slo(3,k) = rz(i)
+            slo(d,k) = slo(d,k) + wrap_lo_off(d)
+          end do
+          do k = 1, nsb_hi_sv(h,d)
+            i = bidx_hi(ob_hi+k, d)
+            shi(1,k) = rx(i);  shi(2,k) = ry(i);  shi(3,k) = rz(i)
+            shi(d,k) = shi(d,k) + wrap_hi_off(d)
+          end do
+
+          call mpi_sendrecv(slo, 3*nsb_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 190+d, &
+                            rhi, 3*nrb_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   190+d, &
+                            CART_COMM, MPI_STATUS_IGNORE, ierr)
+          call mpi_sendrecv(shi, 3*nsb_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   210+d, &
+                            rlo, 3*nrb_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 210+d, &
+                            CART_COMM, MPI_STATUS_IGNORE, ierr)
+
+          do i = 1, nrb_hi_sv(h,d)
+            slot = bslot_hi(or_hi+i, d)
+            rx(slot) = rhi(1,i);  ry(slot) = rhi(2,i);  rz(slot) = rhi(3,i)
+          end do
+          do i = 1, nrb_lo_sv(h,d)
+            slot = bslot_lo(or_lo+i, d)
+            rx(slot) = rlo(1,i);  ry(slot) = rlo(2,i);  rz(slot) = rlo(3,i)
+          end do
+          ob_lo = ob_lo + nsb_lo_sv(h,d);  ob_hi = ob_hi + nsb_hi_sv(h,d)
+          or_lo = or_lo + nrb_lo_sv(h,d);  or_hi = or_hi + nrb_hi_sv(h,d)
+        end do
+      end do
+
+    end associate
+
+  end subroutine ghost_update_bonded
+
+  !---------------------------------------------------------------------------
   ! Rebuild AtomIndex: map global atom ID -> current local (or ghost) slot.
   ! Entries not present on this rank remain 0.
   !---------------------------------------------------------------------------
@@ -476,9 +593,15 @@ contains
         gid=AtomId(i)
         local_index(gid)=i
       end do
+      !** An atom can have several ghost images on this rank. Prefer a fresh one
+      !** (see ghost_update_bonded): the image nearest to a local bonded partner is
+      !** always fresh, and bonded forces use ghost_index on every inner iteration.
       ghost_index=0
       do i=nlocal+1,nlocal+nghosts
         gid=AtomId(i)
+        if(ghost_index(gid) /= 0)then
+          if(ghost_fresh(ghost_index(gid)) .and. .not. ghost_fresh(i))cycle
+        end if
         ghost_index(gid)=i
       end do
 

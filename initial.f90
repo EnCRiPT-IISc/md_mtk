@@ -35,8 +35,10 @@ contains
     !** Set up domain decomposition
     call setup_mpi_domain(mtk,MPI_Communicator)
     call distribute_particles(mtk,rx_g,ry_g,rz_g)
+    call set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
     call ghost_exchange(mtk)
     call build_atom_index_map(mtk)
+    call check_bonded_ghosts(mtk)
 
     !** Initialize neighbor list (build special_bonds)
     call nlist%init(mtk)

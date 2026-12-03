@@ -7,7 +7,7 @@ submodule(mtk_class) forces
   use utils, only: CROSS_PRODUCT
   use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d, fftw_mpi_plan_dft_3d, &
                        fftw_mpi_execute_dft, &
-                       FFTW_FORWARD, FFTW_BACKWARD, FFTW_ESTIMATE, fftw_alloc_complex
+                       FFTW_FORWARD, FFTW_BACKWARD, FFTW_MEASURE, fftw_alloc_complex
   implicit none
 
   !** Ewald params
@@ -131,6 +131,90 @@ submodule(mtk_class) forces
   integer, dimension(:,:), allocatable :: SpecialBondList
 
 contains
+  !=============================================================================================================
+  !** Sets rbond, the depth of the ghost shell refreshed by ghost_update_bonded:
+  !** the largest distance between two atoms of one bond, angle, dihedral or improper
+  !** in the starting configuration, plus the neighbor skin as allowance for vibration.
+  !** check_bonded_ghosts verifies at every rebuild that this was enough.
+  module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+
+    real(pr) :: spansq
+
+    spansq=0._pr
+    if(allocated(Bond))call span(Bond)
+    if(allocated(Angle))call span(Angle)
+    if(allocated(Dihedral))call span(Dihedral)
+    if(allocated(Improper))call span(Improper)
+    rbond=sqrt(spansq)+mtk%neigh_skin
+    if(myrank==0)write(*,'(a,f8.3)')' Bonded ghost range (A):',rbond
+
+  contains
+
+    subroutine span(list)
+      type(BondedAtomsList), dimension(:), intent(in) :: list
+      integer :: t, i, a, b, g1, g2
+      real(pr) :: d(3)
+
+      do t=1,size(list)
+        do i=1,list(t)%Total
+          do a=1,size(list(t)%AtomNumber,1)-1
+            do b=a+1,size(list(t)%AtomNumber,1)
+              g1=list(t)%AtomNumber(a,i)
+              g2=list(t)%AtomNumber(b,i)
+              d=(/rx_g(g1)-rx_g(g2), ry_g(g1)-ry_g(g2), rz_g(g1)-rz_g(g2)/)
+              d=d-mtk%box*anint(d*mtk%boxinv)
+              spansq=max(spansq,sum(d**2))
+            end do
+          end do
+        end do
+      end do
+    end subroutine span
+
+  end subroutine set_bonded_ghost_range
+
+  !=============================================================================================================
+  !** Called after every ghost exchange. Every non-local atom of a bonded term that has
+  !** a local atom must be a fresh ghost, otherwise bonded forces on inner iterations
+  !** would read positions that ghost_update_bonded does not refresh.
+  module subroutine check_bonded_ghosts(mtk)
+    class(mtk_object), intent(in) :: mtk
+
+    integer :: ierr
+
+    if(allocated(Bond))call check(Bond,'bond')
+    if(allocated(Angle))call check(Angle,'angle')
+    if(allocated(Dihedral))call check(Dihedral,'dihedral')
+    if(allocated(Improper))call check(Improper,'improper')
+
+  contains
+
+    subroutine check(list,name)
+      type(BondedAtomsList), dimension(:), intent(in) :: list
+      character(len=*), intent(in) :: name
+      integer :: t, i, a, gid, g
+
+      do t=1,size(list)
+        do i=1,list(t)%Total
+          if(all(mtk%local_index(list(t)%AtomNumber(:,i)) == 0))cycle
+          do a=1,size(list(t)%AtomNumber,1)
+            gid=list(t)%AtomNumber(a,i)
+            if(mtk%local_index(gid) /= 0)cycle
+            g=mtk%ghost_index(gid)
+            if(g /= 0)then
+              if(ghost_fresh(g))cycle
+            end if
+            write(*,'(3a,i0,a,i0,a,f8.3,a)')' ERROR: ',name,' partner atom ',gid,' on rank ',myrank, &
+              ' is outside the bonded ghost range (',rbond,' A)'
+            call mpi_abort(CART_COMM, 1, ierr)
+          end do
+        end do
+      end do
+    end subroutine check
+
+  end subroutine check_bonded_ghosts
+
   !=============================================================================================================
   module subroutine build_bonded_list(config_file,special_bond)
     character(len=*), intent(in) :: config_file
@@ -405,12 +489,14 @@ contains
     allocate(xfer_req(2*nprocs))
     deallocate(fft_box_all, brick_lo_all, brick_n_all)
 
+    !** FFTW_MEASURE: the plans are timed once at start-up. On a Xeon Gold 6132 this
+    !** halved the FFT time compared with FFTW_ESTIMATE (no difference on Apple Silicon).
     Plan_f = fftw_mpi_plan_dft_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Q_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_FORWARD, FFTW_ESTIMATE)
+        Q_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_FORWARD, FFTW_MEASURE)
     Plan_b = fftw_mpi_plan_dft_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Qinv_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_BACKWARD, FFTW_ESTIMATE)
+        Qinv_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_BACKWARD, FFTW_MEASURE)
 
   end subroutine Initialize_spme4
 
