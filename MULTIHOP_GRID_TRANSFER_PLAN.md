@@ -1,6 +1,6 @@
 # Plan: multi-hop atom ghosts, then targeted SPME grid transfer
 
-Supersedes the 1D z-only recommendation in `FILLBRICK_REFACTOR.md`. The 3D Cartesian
+Supersedes an earlier 1D z-only "fillbrick" proposal (document since removed). The 3D Cartesian
 atom decomposition and the FFTW-MPI z-slab FFT are both kept.
 
 ## Why
@@ -144,7 +144,7 @@ Benchmark inputs, 2000 steps, Apple M-series laptop (4 performance + 6 efficienc
 | 4 | 10.9, 10.8, 10.9 | 10.4, 10.6, 10.8 |
 
 The grid transfer gives about 2% at 4 ranks and nothing measurable at 2–3 ranks. The
-2.6–2.8× estimate in `FILLBRICK_REFACTOR.md` did not hold: on shared memory at Kf = 40 the
+2.6–2.8× estimate of the earlier fillbrick proposal did not hold: on shared memory at Kf = 40 the
 full-grid collectives were not the bottleneck. The change removes a cost that grows as
 Kf³ (16 MB per rank per step at Kf = 100) and that would be more expensive on a network
 interconnect; neither was measured here.
