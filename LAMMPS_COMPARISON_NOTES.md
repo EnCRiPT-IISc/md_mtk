@@ -174,14 +174,10 @@ Linux.
 
 ## How to reproduce on Linux
 
-Timer build (prints per-rank `TIMER` and `SPME` lines; changes no physics):
-
-```bash
-patch -p1 < timers2.patch        # applies to the committed source
-make clean && make
-# ... run ...
-patch -R -p1 < timers2.patch && make
-```
+The per-part breakdowns above came from a temporary timer build: `MPI_Wtime()` calls
+around each force routine and the neighbour-list update in `nve_run` (`integrate.f90`),
+and around each stage of `compute_forces_spme4` (`forces.f90`), printed per rank at the
+end of the run. The patch was not kept; it changed no physics and is simple to recreate.
 
 Pinned runs (Intel MPI; CPUs 0–13 are socket 0, 14–27 socket 1):
 
@@ -217,11 +213,10 @@ make -j 14 && sudo make install        # do not set CFLAGS
 | + self-copy fix | not rerun | not rerun | 6.67 |
 | LAMMPS | 12.4 | not run | 8.7 |
 
-## Files kept from this investigation (untracked)
+## Files from this investigation
 
-- `timers2.patch`: timer build; applies to the committed source.
-- `lscpu.info`: CPU description of the Linux machine.
-- `FastMD/`: the three papers on atom reordering and cluster pair lists.
+- `FastMD/` (untracked): the three papers on atom reordering and cluster pair lists.
 
-The Linux result logs, `timers.patch` and the source package `md_mtk_src.tgz` were
-deleted on 2026-12-03; their figures are in the tables above.
+The Linux result logs, the timer patches, the CPU description (`lscpu.info`) and the
+source package sent to the Linux machine were deleted on 2026-12-03; their figures are in
+the tables above.
