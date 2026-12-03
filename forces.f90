@@ -1375,6 +1375,8 @@ contains
             gid2=Bond(btype)%AtomNumber(2,i)
 
             local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0) /)
+            !** no atom of this term is on this rank: nothing to compute here
+            if(.not. any(local))cycle
             if(local(1))then
               atm1=local_index(gid1)
             else
@@ -1451,6 +1453,8 @@ contains
             gid3=Angle(atype)%AtomNumber(3,i)
 
             local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0)/)
+            !** no atom of this term is on this rank: nothing to compute here
+            if(.not. any(local))cycle
             if(local(1))then
               atm1=local_index(gid1)
             else
@@ -1560,6 +1564,8 @@ contains
             gid4=Dihedral(dtype)%AtomNumber(4,i)
 
             local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4) /=0) /)
+            !** no atom of this term is on this rank: nothing to compute here
+            if(.not. any(local))cycle
             if(local(1))then
               atm1=local_index(gid1)
             else
@@ -1695,6 +1701,8 @@ contains
             gid4=Improper(itype)%AtomNumber(4,i)
 
             local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4)) /=0 /)
+            !** no atom of this term is on this rank: nothing to compute here
+            if(.not. any(local))cycle
             if(local(1))then
               atm1=local_index(gid1)
             else
@@ -1798,6 +1806,8 @@ contains
             gid4=Improper(itype)%AtomNumber(4,i)
 
             local=(/(local_index(gid1) /= 0), (local_index(gid2) /= 0), (local_index(gid3) /= 0), (local_index(gid4)) /=0 /)
+            !** no atom of this term is on this rank: nothing to compute here
+            if(.not. any(local))cycle
             if(local(1))then
               atm1=local_index(gid1)
             else
