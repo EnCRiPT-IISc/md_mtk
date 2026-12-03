@@ -93,6 +93,7 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
   - `rbond` = largest distance between two atoms of one bonded term in the starting configuration + `neigh_skin` (`set_bonded_ghost_range`).
   - `ghost_exchange` builds the short lists (`bidx_*`, `bslot_*`, `ghost_fresh`); `check_bonded_ghosts` aborts at a rebuild if a bonded partner of a local atom is not a fresh ghost.
   - `ghost_index` prefers a fresh image when an atom has several ghost images on a rank.
+- All ghost and migration exchanges go through `exch_n`/`exch_r`/`exch_i`, which copy directly when a rank is its own neighbor (one domain along that dimension) and use `MPI_Sendrecv` otherwise. Self-messages are very slow with some MPI transports (Intel MPI with the `tcp` provider).
 - `domlo`/`domhi` (sub-domain bounds) are private module variables in `mtk_class.f90` so that both `mpi_domain` and `forces` can see them.
 - `local_index(gid)` / `ghost_index(gid)` — O(1) global-ID → local array index maps, rebuilt each step.
 

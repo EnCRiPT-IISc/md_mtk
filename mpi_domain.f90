@@ -273,43 +273,23 @@ contains
         off_lo = off_lo + ns_lo;  off_hi = off_hi + ns_hi
 
         ! Exchange counts
-        call mpi_sendrecv(ns_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 10+d, &
-                          nr_hi, 1, MPI_INTEGER, face_neighbors(2*d),   10+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(ns_hi, 1, MPI_INTEGER, face_neighbors(2*d),   20+d, &
-                          nr_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 20+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_n(ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 10+d)
+        call exch_n(ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 20+d)
 
         ! Exchange positions
-        call mpi_sendrecv(slo, 3*ns_lo, MPI_REAL, face_neighbors(2*d-1), 30+d, &
-                          rhi, 3*nr_hi, MPI_REAL, face_neighbors(2*d),   30+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(shi, 3*ns_hi, MPI_REAL, face_neighbors(2*d),   40+d, &
-                          rlo, 3*nr_lo, MPI_REAL, face_neighbors(2*d-1), 40+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_r(slo, rhi, 3, ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 30+d)
+        call exch_r(shi, rlo, 3, ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 40+d)
 
         ! Exchange global IDs
-        call mpi_sendrecv(gslo, ns_lo, MPI_INTEGER, face_neighbors(2*d-1), 50+d, &
-                          grhi, nr_hi, MPI_INTEGER, face_neighbors(2*d),   50+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(gshi, ns_hi, MPI_INTEGER, face_neighbors(2*d),   60+d, &
-                          grlo, nr_lo, MPI_INTEGER, face_neighbors(2*d-1), 60+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_i(gslo, grhi, ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 50+d)
+        call exch_i(gshi, grlo, ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 60+d)
 
         ! Exchange the bonded-only subsets: which entries of the messages above
         ! will be refreshed by ghost_update_bonded
-        call mpi_sendrecv(nb_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 150+d, &
-                          nrb_hi, 1, MPI_INTEGER, face_neighbors(2*d),  150+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(nb_hi, 1, MPI_INTEGER, face_neighbors(2*d),   160+d, &
-                          nrb_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 160+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(kslo, nb_lo, MPI_INTEGER, face_neighbors(2*d-1), 170+d, &
-                          krhi, nrb_hi, MPI_INTEGER, face_neighbors(2*d),  170+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(kshi, nb_hi, MPI_INTEGER, face_neighbors(2*d),   180+d, &
-                          krlo, nrb_lo, MPI_INTEGER, face_neighbors(2*d-1), 180+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_n(nb_lo, nrb_hi, face_neighbors(2*d-1), face_neighbors(2*d), 150+d)
+        call exch_n(nb_hi, nrb_lo, face_neighbors(2*d), face_neighbors(2*d-1), 160+d)
+        call exch_i(kslo, krhi, nb_lo, nrb_hi, face_neighbors(2*d-1), face_neighbors(2*d), 170+d)
+        call exch_i(kshi, krlo, nb_hi, nrb_lo, face_neighbors(2*d), face_neighbors(2*d-1), 180+d)
         nsb_lo_sv(h,d) = nb_lo;   nsb_hi_sv(h,d) = nb_hi
         nrb_lo_sv(h,d) = nrb_lo;  nrb_hi_sv(h,d) = nrb_hi
         ghost_fresh(ntotal+1:ntotal+nr_hi+nr_lo) = .false.
@@ -422,26 +402,14 @@ contains
         end do
 
         !** send and receive buffer sizes
-        call mpi_sendrecv(ns_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 70+d, &
-                          nr_hi, 1, MPI_INTEGER, face_neighbors(2*d),   70+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(ns_hi, 1, MPI_INTEGER, face_neighbors(2*d),   80+d, &
-                          nr_lo, 1, MPI_INTEGER, face_neighbors(2*d-1), 80+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_n(ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 70+d)
+        call exch_n(ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 80+d)
         !** send and receive buffers
-        call mpi_sendrecv(slo_m, 6*ns_lo, MPI_REAL, face_neighbors(2*d-1), 90+d, &
-                          rhi_m, 6*nr_hi, MPI_REAL, face_neighbors(2*d),   90+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(shi_m, 6*ns_hi, MPI_REAL, face_neighbors(2*d),   100+d, &
-                          rlo_m, 6*nr_lo, MPI_REAL, face_neighbors(2*d-1), 100+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_r(slo_m, rhi_m, 6, ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 90+d)
+        call exch_r(shi_m, rlo_m, 6, ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 100+d)
         !** send and receive atom ids
-        call mpi_sendrecv(gslo_m, ns_lo, MPI_INTEGER, face_neighbors(2*d-1), 110+d, &
-                          grhi_m, nr_hi, MPI_INTEGER, face_neighbors(2*d),   110+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
-        call mpi_sendrecv(gshi_m, ns_hi, MPI_INTEGER, face_neighbors(2*d),   120+d, &
-                          grlo_m, nr_lo, MPI_INTEGER, face_neighbors(2*d-1), 120+d, &
-                          CART_COMM, MPI_STATUS_IGNORE, ierr)
+        call exch_i(gslo_m, grhi_m, ns_lo, nr_hi, face_neighbors(2*d-1), face_neighbors(2*d), 110+d)
+        call exch_i(gshi_m, grlo_m, ns_hi, nr_lo, face_neighbors(2*d), face_neighbors(2*d-1), 120+d)
 
         ! Compact: drop departed particles
         new_n = 0
@@ -503,12 +471,8 @@ contains
           end do
           off_lo = off_lo + ns_lo_sv(h,d);  off_hi = off_hi + ns_hi_sv(h,d)
 
-          call mpi_sendrecv(slo, 3*ns_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 130+d, &
-                            rhi, 3*nr_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   130+d, &
-                            CART_COMM, MPI_STATUS_IGNORE, ierr)
-          call mpi_sendrecv(shi, 3*ns_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   140+d, &
-                            rlo, 3*nr_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 140+d, &
-                            CART_COMM, MPI_STATUS_IGNORE, ierr)
+          call exch_r(slo, rhi, 3, ns_lo_sv(h,d), nr_hi_sv(h,d), face_neighbors(2*d-1), face_neighbors(2*d), 130+d)
+          call exch_r(shi, rlo, 3, ns_hi_sv(h,d), nr_lo_sv(h,d), face_neighbors(2*d), face_neighbors(2*d-1), 140+d)
 
           do i = 1, nr_hi_sv(h,d)
             slot = recv_hi_slot(h,d) + i - 1
@@ -552,12 +516,8 @@ contains
             shi(d,k) = shi(d,k) + wrap_hi_off(d)
           end do
 
-          call mpi_sendrecv(slo, 3*nsb_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 190+d, &
-                            rhi, 3*nrb_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   190+d, &
-                            CART_COMM, MPI_STATUS_IGNORE, ierr)
-          call mpi_sendrecv(shi, 3*nsb_hi_sv(h,d), MPI_REAL, face_neighbors(2*d),   210+d, &
-                            rlo, 3*nrb_lo_sv(h,d), MPI_REAL, face_neighbors(2*d-1), 210+d, &
-                            CART_COMM, MPI_STATUS_IGNORE, ierr)
+          call exch_r(slo, rhi, 3, nsb_lo_sv(h,d), nrb_hi_sv(h,d), face_neighbors(2*d-1), face_neighbors(2*d), 190+d)
+          call exch_r(shi, rlo, 3, nsb_hi_sv(h,d), nrb_lo_sv(h,d), face_neighbors(2*d), face_neighbors(2*d-1), 210+d)
 
           do i = 1, nrb_hi_sv(h,d)
             slot = bslot_hi(or_hi+i, d)
@@ -575,6 +535,50 @@ contains
     end associate
 
   end subroutine ghost_update_bonded
+
+  !---------------------------------------------------------------------------
+  ! Exchange helpers for ghost exchange and migration: send to rank dest, receive
+  ! from rank src. With a single domain along a dimension a rank is its own
+  ! neighbor on both sides; the data is then copied directly, without MPI
+  ! (self-messages are very slow with some MPI transports).
+  !---------------------------------------------------------------------------
+  subroutine exch_n(ns, nr, dest, src, tag)
+    integer, intent(in)  :: ns, dest, src, tag
+    integer, intent(out) :: nr
+    integer :: ierr
+    if (dest == myrank .and. src == myrank) then
+      nr = ns
+    else
+      call mpi_sendrecv(ns, 1, MPI_INTEGER, dest, tag, nr, 1, MPI_INTEGER, src, tag, &
+                        CART_COMM, MPI_STATUS_IGNORE, ierr)
+    end if
+  end subroutine exch_n
+
+  subroutine exch_r(sbuf, rbuf, nrow, ns, nr, dest, src, tag)
+    integer, intent(in)     :: nrow, ns, nr, dest, src, tag
+    real(pr), intent(in)    :: sbuf(nrow,*)
+    real(pr), intent(inout) :: rbuf(nrow,*)
+    integer :: ierr
+    if (dest == myrank .and. src == myrank) then
+      rbuf(:,1:ns) = sbuf(:,1:ns)
+    else
+      call mpi_sendrecv(sbuf, nrow*ns, MPI_REAL, dest, tag, rbuf, nrow*nr, MPI_REAL, src, tag, &
+                        CART_COMM, MPI_STATUS_IGNORE, ierr)
+    end if
+  end subroutine exch_r
+
+  subroutine exch_i(sbuf, rbuf, ns, nr, dest, src, tag)
+    integer, intent(in)    :: ns, nr, dest, src, tag
+    integer, intent(in)    :: sbuf(*)
+    integer, intent(inout) :: rbuf(*)
+    integer :: ierr
+    if (dest == myrank .and. src == myrank) then
+      rbuf(1:ns) = sbuf(1:ns)
+    else
+      call mpi_sendrecv(sbuf, ns, MPI_INTEGER, dest, tag, rbuf, nr, MPI_INTEGER, src, tag, &
+                        CART_COMM, MPI_STATUS_IGNORE, ierr)
+    end if
+  end subroutine exch_i
 
   !---------------------------------------------------------------------------
   ! Rebuild AtomIndex: map global atom ID -> current local (or ghost) slot.
