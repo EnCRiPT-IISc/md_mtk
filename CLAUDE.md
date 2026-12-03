@@ -32,18 +32,24 @@ Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger 
 
 ## MPI scaling (Apple M-series, shared memory, 2000 steps, 6050 atoms)
 
-| Ranks | Time (s) | Speedup | Efficiency |
-|-------|----------|---------|------------|
-| 1     | 20.85    | 1.00×   | 100%       |
-| 2     | 12.78    | 1.63×   | 81.6%      |
-| 3     | 11.23    | 1.86×   | 61.9%      |
-| 4     | 9.77     | 2.13×   | 53.4%      |
+Benchmark inputs (`benchmark/`), wall time including start-up, median of three runs,
+measured 2026-12-03 at commit 0c474a9.
 
-Efficiency drops at 3–4 ranks mainly because of the **small grain size**: ~1500 atoms/rank at 4 ranks, each carrying about 6 ghost atoms per local atom, so ghost-exchange and neighbor-list overhead is a large fraction of step time.
+| Ranks | Grid  | Time (s) | Speedup | Efficiency |
+|-------|-------|----------|---------|------------|
+| 1     | 1×1×1 | 19.72    | 1.00×   | 100%       |
+| 2     | 2×1×1 | 10.89    | 1.81×   | 90.5%      |
+| 3     | 3×1×1 | 9.53     | 2.07×   | 69.0%      |
+| 4     | 2×2×1 | 7.48     | 2.64×   | 65.9%      |
 
-The table predates the targeted SPME grid transfer (see SPME section). The full-grid collectives it replaced (`MPI_Alltoallv` for spreading, `MPI_Iallgatherv` of `Qinv_full`) were *not* a significant cost on shared memory at Kf=40: removing them changed wall time by about 2% at 4 ranks and within noise at 2–3 ranks. Their cost grows as Kf³ and would matter more for larger boxes and on network interconnects.
+The laptop has 4 performance and 6 efficiency cores, so runs above 4 ranks are not
+comparable. Run-to-run spread is about ±0.4 s.
 
-On a real cluster with network interconnects scaling at this atom count would be worse.
+What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. Pairs that cross a rank boundary are computed on both ranks, and the neighbor build and ghost updates do not shrink in proportion.
+
+For results on a 2-socket Xeon machine and the comparison with LAMMPS, see `LAMMPS_COMPARISON_NOTES.md`. Points from that work that matter when running elsewhere:
+- Build FFTW with optimisation (do not set `CFLAGS` when configuring it); an unoptimised FFTW made the FFTs about 7× slower.
+- Pin ranks, and on a 2-socket machine split them across both sockets.
 
 ## Profiling (macOS)
 
