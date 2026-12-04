@@ -119,7 +119,7 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
   - `fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)` — distributed backward FFT.
   - FFT layout → brick: the same lists in reverse return `real(Qinv_slab)` to each brick; non-blocking, overlapped with the self-energy and intramolecular loops. Force interpolation reads `Qbrick`.
 - The transfer lists are built once in `Initialize_spme4` by `brick_box_overlap` from each rank's brick and each rank's FFT box (`fft_box`). The FFT layout enters only through `fft_box`, so a pencil FFT would only need to fill that table differently.
-- The spreading loop aborts with an error if an atom's stencil falls outside the brick (atom drifted further than the margin `sqrt(0.5*neigh_skin) + half a grid spacing`, which mirrors the rebuild test in `nlist_update`).
+- The spreading loop aborts with an error if an atom's stencil falls outside the brick (atom drifted further than the margin half the neighbor skin + half a grid spacing, which mirrors the rebuild test in `nlist_update`).
 - PSI (influence function) computed only for each rank's k-slab in `Initialize_spme4`.
 - B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`).
 - Self-energy and intramolecular corrections accumulated into `ePot_self`, then `MPI_Allreduce`'d once.

@@ -262,7 +262,7 @@ contains
 
     rebuild=.false.
     do atm=1,mtk%nlocal
-      if((nlist%dx(atm)**2+nlist%dy(atm)**2+nlist%dz(atm)**2) > 0.5_pr*mtk%neigh_skin)then
+      if((nlist%dx(atm)**2+nlist%dy(atm)**2+nlist%dz(atm)**2) > (0.5_pr*mtk%neigh_skin)**2)then
         rebuild=.true.
         exit
       end if

@@ -60,7 +60,7 @@ and exchanges only the brick/slab overlaps with the FFT owners.
   - `glo = floor(Kf*(domlo - margin)/box) - 3`, `ghi = floor(Kf*(domhi + margin)/box)`
   - `n = min(ghi - glo + 1, Kf)`; a brick that would exceed the box is the full periodic
     range.
-  - `margin = sqrt(0.5*neigh_skin) + 0.5*box/Kf`: the drift allowed by the rebuild test in
+  - `margin = 0.5*neigh_skin + 0.5*box/Kf`: the drift allowed by the rebuild test in
     `nlist_update`, plus half a grid spacing. The 3 extra planes below are the 4th-order
     B-spline stencil, which reaches `floor(u)-3 .. floor(u)`.
   - Brick-local index of global plane `g`: `modulo(g - glo, Kf) + 1`.

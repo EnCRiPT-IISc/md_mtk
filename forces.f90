@@ -476,7 +476,7 @@ contains
     !** reaches 3 cells below it. Atoms can leave the sub-domain between neighbor-list
     !** rebuilds by the displacement that triggers a rebuild (see nlist_update); half a
     !** grid spacing is added on top of that.
-    margin = sqrt(0.5_pr*neigh_skin) + 0.5_pr*box/real(Kf,pr)
+    margin = 0.5_pr*neigh_skin + 0.5_pr*box/real(Kf,pr)
     do d = 1, 3
       glo = floor(real(Kf,pr)*(domlo(d)-margin)/box) - 3
       ghi = floor(real(Kf,pr)*(domhi(d)+margin)/box)
