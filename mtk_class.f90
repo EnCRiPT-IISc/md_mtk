@@ -59,6 +59,15 @@ module mtk_class
     procedure, private :: migrate_particles
     procedure, private :: ghost_update
     procedure, private :: build_atom_index_map
+    procedure, private :: ghost_update_bonded
+    procedure, private :: set_bonded_ghost_range
+    procedure, private :: check_bonded_ghosts
+    procedure, private :: rigid_init
+    procedure, private :: rigid_report
+    procedure, private :: build_rigid_local
+    procedure, private :: settle_positions
+    procedure, private :: settle_velocities
+    procedure, private :: rigid_start_velocities
     procedure, private :: compute_forces_pair
     procedure, private :: compute_forces_spme4
     procedure, private :: compute_forces_bond
@@ -296,6 +305,23 @@ module mtk_class
       type(mtk_object), intent(inout) :: mtk
     end subroutine nlist_update
   end interface
+
+  !============================================================================================================
+  !** The procedures above are reached through the type-bound names (mtk%..., nlist%...)
+  !** only; their specific names are not visible outside this module and its submodules.
+  !** build_bonded_list and Initialize_spme4 take no object and are called directly.
+  private :: mtk_init, read_input, read_config, write_config, nve_run, get_energy
+  private :: generate_velocities, zero_linear_momentum, scatter_velocities, gather_positions
+  private :: compute_kinetic_energy, init_snapshot, save_snapshot, restore_snapshot
+  private :: setup_mpi_domain, distribute_particles, ghost_exchange, migrate_particles
+  private :: ghost_update, ghost_update_bonded, build_atom_index_map
+  private :: set_bonded_ghost_range, check_bonded_ghosts
+  private :: rigid_init, rigid_report, build_rigid_local
+  private :: settle_positions, settle_velocities, rigid_start_velocities
+  private :: build_bonded_list, Initialize_spme4
+  private :: compute_forces_pair, compute_forces_spme4, compute_forces_bond
+  private :: compute_forces_angle, compute_forces_dihedral, compute_forces_improper
+  private :: nlist_init, nlist_create, nlist_update
 
   !============================================================================================================
   !** Neighbor List

@@ -273,11 +273,11 @@ contains
       call mtk%migrate_particles
       call mtk%ghost_exchange
       call mtk%build_atom_index_map
-      call build_rigid_local(mtk)
-      call check_bonded_ghosts(mtk)
+      call mtk%build_rigid_local
+      call mtk%check_bonded_ghosts
       call nlist%create(mtk)
     else
-      call ghost_update(mtk)
+      call mtk%ghost_update
     end if
 
   end subroutine nlist_update

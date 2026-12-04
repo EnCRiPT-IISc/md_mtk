@@ -77,7 +77,7 @@ contains
           rz(1:nlocal)=rz(1:nlocal)+dt*vz(1:nlocal)/respa_steps
           !** rigid molecules, position stage: constrained positions and the matching
           !** velocity correction
-          call settle_positions(mtk,rx_old,ry_old,rz_old,dt/real(respa_steps,pr))
+          call mtk%settle_positions(rx_old,ry_old,rz_old,dt/real(respa_steps,pr))
           nlist%dx(1:nlocal)=nlist%dx(1:nlocal)+(rx(1:nlocal)-rx_old)
           nlist%dy(1:nlocal)=nlist%dy(1:nlocal)+(ry(1:nlocal)-ry_old)
           nlist%dz(1:nlocal)=nlist%dz(1:nlocal)+(rz(1:nlocal)-rz_old)
@@ -87,7 +87,7 @@ contains
           if(mod(iter_r,respa(5))==0 .or. mod(iter_r,respa(6))==0)then
             call nlist%update(mtk)
           else
-            call ghost_update_bonded(mtk)
+            call mtk%ghost_update_bonded
           end if
 
           !** Compute forces
@@ -130,7 +130,7 @@ contains
             vz(1:nlocal)=vz(1:nlocal)+dth*az(1:nlocal,6)*respa_factor(6)
           end if
           !** rigid molecules, velocity stage: no relative velocity along the bonds
-          call settle_velocities(mtk)
+          call mtk%settle_velocities
 
         end do
 

@@ -245,7 +245,7 @@ contains
 
     if(nrigid == 0 .or. .not. rigid_constrain)return
 
-    call settle_velocities(mtk)
+    call mtk%settle_velocities
     call mtk%compute_kinetic_energy
     call MPI_Allreduce(mtk%eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
     ndof=3*mtk%NumberOfAtoms-3*nrigid-3

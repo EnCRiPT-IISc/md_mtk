@@ -31,18 +31,18 @@ contains
     !** read positions, bonded atoms list and special bond list
     call mtk%read_config(config_file,rx_g,ry_g,rz_g)
     !** rigid molecules: check, make whole and place on their templates
-    call rigid_init(mtk,rx_g,ry_g,rz_g)
+    call mtk%rigid_init(rx_g,ry_g,rz_g)
     call build_bonded_list(config_file,mtk%NumberOfAtoms,nlist%nexcl,nlist%excl)
 
     !** Set up domain decomposition
-    call setup_mpi_domain(mtk,MPI_Communicator)
-    call rigid_report(mtk)
-    call distribute_particles(mtk,rx_g,ry_g,rz_g)
-    call set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
-    call ghost_exchange(mtk)
-    call build_atom_index_map(mtk)
-    call build_rigid_local(mtk)
-    call check_bonded_ghosts(mtk)
+    call mtk%setup_mpi_domain(MPI_Communicator)
+    call mtk%rigid_report
+    call mtk%distribute_particles(rx_g,ry_g,rz_g)
+    call mtk%set_bonded_ghost_range(rx_g,ry_g,rz_g)
+    call mtk%ghost_exchange
+    call mtk%build_atom_index_map
+    call mtk%build_rigid_local
+    call mtk%check_bonded_ghosts
 
     !** Initialize neighbor list
     call nlist%init(mtk)
@@ -58,7 +58,7 @@ contains
     end if
     call mtk%scatter_velocities(MPI_Communicator,vx_g,vy_g,vz_g)
     !** rigid molecules: velocities consistent with the constraints
-    call rigid_start_velocities(mtk)
+    call mtk%rigid_start_velocities
 
     !-----------------------------------------------------------------------------------------------------
     !** Compute initial energy and forces
