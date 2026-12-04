@@ -234,27 +234,48 @@ contains
   end subroutine settle_velocities
 
   !=====================================================================================
-  !** Starting velocities are drawn per atom, without regard to the constraints. Remove
-  !** the components along the bonds, then rescale to the requested temperature using
-  !** the constrained number of degrees of freedom (three fewer per rigid molecule).
-  module subroutine rigid_start_velocities(mtk)
-    class(mtk_object), intent(inout) :: mtk
+  !** Called on rank 0 on the global starting velocities, after generate_velocities and
+  !** zero_linear_momentum and before they are scattered to the ranks. The velocities
+  !** are drawn per atom, without regard to the constraints: remove the components along
+  !** the bonds of every rigid molecule, then rescale all velocities to the requested
+  !** temperature using the constrained number of degrees of freedom (three fewer per
+  !** rigid molecule). Neither step changes the total linear momentum.
+  !** rx_g.. are the starting positions as left by rigid_init (molecules whole).
+  module subroutine rigid_start_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
 
-    real(dp) :: ke, target_ke, scale
-    integer :: ndof, ierr
+    integer :: m, i, g(3), ndof
+    real(dp) :: a(3), b(3), c(3), va(3), vb(3), vc(3), ke, target_ke, scale
 
     if(nrigid == 0 .or. .not. rigid_constrain)return
 
-    call mtk%settle_velocities
-    call mtk%compute_kinetic_energy
-    call MPI_Allreduce(mtk%eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
+    do m=1,nrigid
+      g=rigid_atoms(:,m)
+      a=0._dp
+      b=real((/rx_g(g(2))-rx_g(g(1)), ry_g(g(2))-ry_g(g(1)), rz_g(g(2))-rz_g(g(1))/),dp)
+      c=real((/rx_g(g(3))-rx_g(g(1)), ry_g(g(3))-ry_g(g(1)), rz_g(g(3))-rz_g(g(1))/),dp)
+      va=real((/vx_g(g(1)),vy_g(g(1)),vz_g(g(1))/),dp)
+      vb=real((/vx_g(g(2)),vy_g(g(2)),vz_g(g(2))/),dp)
+      vc=real((/vx_g(g(3)),vy_g(g(3)),vz_g(g(3))/),dp)
+      call settle_vel(stl(rigid_tmpl(m)),a,b,c,va,vb,vc)
+      vx_g(g(1))=real(va(1),pr);  vy_g(g(1))=real(va(2),pr);  vz_g(g(1))=real(va(3),pr)
+      vx_g(g(2))=real(vb(1),pr);  vy_g(g(2))=real(vb(2),pr);  vz_g(g(2))=real(vb(3),pr)
+      vx_g(g(3))=real(vc(1),pr);  vy_g(g(3))=real(vc(2),pr);  vz_g(g(3))=real(vc(3),pr)
+    end do
+
+    ke=0._dp
+    do i=1,mtk%NumberOfAtoms
+      ke=ke+0.5_dp*real(Mass(mtk%AtomType(i)),dp)*(real(vx_g(i),dp)**2+real(vy_g(i),dp)**2+real(vz_g(i),dp)**2)
+    end do
     ndof=3*mtk%NumberOfAtoms-3*nrigid-3
     !** same units as generate_velocities: mass * velocity**2
     target_ke=0.5_dp*real(ndof,dp)*1.0e-7_dp*MOLAR_GAS_CONSTANT*real(Temperature,dp)
     scale=sqrt(target_ke/ke)
-    mtk%vx(1:mtk%nlocal)=mtk%vx(1:mtk%nlocal)*real(scale,pr)
-    mtk%vy(1:mtk%nlocal)=mtk%vy(1:mtk%nlocal)*real(scale,pr)
-    mtk%vz(1:mtk%nlocal)=mtk%vz(1:mtk%nlocal)*real(scale,pr)
+    vx_g=vx_g*real(scale,pr)
+    vy_g=vy_g*real(scale,pr)
+    vz_g=vz_g*real(scale,pr)
   end subroutine rigid_start_velocities
 
 end submodule settle

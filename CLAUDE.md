@@ -115,7 +115,7 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - Arithmetic is in `real64` on coordinates relative to the old oxygen position; bond lengths are held to about 2e-6 Å, the precision of the `real32` position arrays.
 - `settle_positions` does not use the drifted `real32` positions. It puts the old molecule exactly on its template, redoes the drift in double precision, and feeds only that constraint displacement into the velocities. Correcting the stored 1e-6 Å rounding error directly would divide it by the time step and kick the velocities at random every step; with RESPA inner steps of 0.125 fs that heated the system by 2.4 kcal/mol per ps.
 - Exclusions: `build_bonded_list` adds the three atom pairs of each rigid water, so the pair lists and the SPME intramolecular correction treat them like bonded pairs.
-- Starting velocities are projected onto the constraints and rescaled to the target temperature with `3N - 3*nrigid - 3` degrees of freedom (`rigid_start_velocities`).
+- Starting velocities: on rank 0, right after `generate_velocities` and `zero_linear_momentum` and before the scatter, `rigid_start_velocities` projects the global velocities onto the constraints and rescales them to the target temperature with `3N - 3*nrigid - 3` degrees of freedom. It must come after the momentum removal, which changes O and H velocities by different amounts. The starting velocities do not depend on the number of ranks.
 - Test hook: `MDMTK_RIGID_NO_CONSTRAINT=1` keeps whole-molecule ownership but applies no constraint. With the molecules' bonds and angles also in the input, it must reproduce the flexible run.
 - Not implemented: massless sites (TIP4P/TIP5P), constraints on other molecules, the constraint virial.
 

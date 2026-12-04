@@ -55,10 +55,10 @@ contains
     if(myrank==0)then
       call mtk%generate_velocities(vx_g,vy_g,vz_g)
       call mtk%zero_linear_momentum(vx_g,vy_g,vz_g)
+      !** rigid molecules: velocities consistent with the constraints
+      call mtk%rigid_start_velocities(rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
     end if
     call mtk%scatter_velocities(MPI_Communicator,vx_g,vy_g,vz_g)
-    !** rigid molecules: velocities consistent with the constraints
-    call mtk%rigid_start_velocities
 
     !-----------------------------------------------------------------------------------------------------
     !** Compute initial energy and forces

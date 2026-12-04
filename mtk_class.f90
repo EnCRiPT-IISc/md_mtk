@@ -258,8 +258,10 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine settle_velocities
 
-    module subroutine rigid_start_velocities(mtk)
-      class(mtk_object), intent(inout) :: mtk
+    module subroutine rigid_start_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+      real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
     end subroutine rigid_start_velocities
 
     !----------------------------------------------------------------------------------------------------
