@@ -1,12 +1,24 @@
 submodule(mtk_class) snapshot_class
+  !*************************************************************************************
+  !** Snapshot of the configuration, for hybrid Monte Carlo: save_snapshot before a     **
+  !** trial trajectory, restore_snapshot if the trial is rejected.                      **
+  !**                                                                                   **
+  !** A snapshot holds, for the local atoms of each rank: IDs, positions, all six       **
+  !** acceleration columns, the potential energies and the displacement since the last  **
+  !** neighbor-list build. Velocities are not saved: the caller draws new ones after    **
+  !** every trial (generate_velocities, constrain_velocities, scatter_velocities).      **
+  !** Ghost atoms and neighbor lists are rebuilt on restore.                            **
+  !*************************************************************************************
   implicit none
 
 contains
+  !** Allocates the snapshot arrays with the sizes of the object's arrays
   module subroutine init_snapshot(mtk,snapshot)
     class(mtk_object), intent(in) :: mtk
     type(mtk_snapshot), intent(out) :: snapshot
 
-    !** allocate arrays
+    snapshot%nlocal=0
+    snapshot%ePot=0._dp
     snapshot%AtomId=mtk%AtomId
     snapshot%rx=mtk%rx
     snapshot%ry=mtk%ry
@@ -14,6 +26,9 @@ contains
     snapshot%ax=mtk%ax
     snapshot%ay=mtk%ay
     snapshot%az=mtk%az
+    snapshot%dx=nlist%dx
+    snapshot%dy=nlist%dy
+    snapshot%dz=nlist%dz
   end subroutine init_snapshot
 
   module subroutine save_snapshot(mtk,snapshot)
@@ -33,6 +48,10 @@ contains
     snapshot%ay=mtk%ay
     snapshot%az=mtk%az
     snapshot%ePot=mtk%ePot
+
+    snapshot%dx(1:nlocal)=nlist%dx(1:nlocal)
+    snapshot%dy(1:nlocal)=nlist%dy(1:nlocal)
+    snapshot%dz(1:nlocal)=nlist%dz(1:nlocal)
 
   end subroutine save_snapshot
 
@@ -54,10 +73,22 @@ contains
     mtk%az=snapshot%az
     mtk%ePot=snapshot%ePot
 
+    !** The saved atoms keep their saved owners (no migration, so that the saved
+    !** accelerations stay aligned with the atoms); ghosts and lists are rebuilt.
     call mtk%ghost_exchange
     call mtk%build_atom_index_map
     call mtk%build_rigid_local
     call nlist%create(mtk)
+
+    !** nlist%create has zeroed the displacement counters, but the saved atoms had
+    !** already moved since they were last inside their owner's sub-domain. Put the
+    !** saved counters back, so that the next rebuild (and migration) comes when it
+    !** would have come without the restore. Otherwise an atom could drift up to a
+    !** full skin from its sub-domain: pairs near the cutoff could be missed and the
+    !** SPME brick margin exceeded.
+    nlist%dx(1:nlocal)=snapshot%dx(1:nlocal)
+    nlist%dy(1:nlocal)=snapshot%dy(1:nlocal)
+    nlist%dz(1:nlocal)=snapshot%dz(1:nlocal)
 
   end subroutine restore_snapshot
 

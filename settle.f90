@@ -234,20 +234,29 @@ contains
   end subroutine settle_velocities
 
   !=====================================================================================
-  !** Called on rank 0 on the global starting velocities, after generate_velocities and
-  !** zero_linear_momentum and before they are scattered to the ranks. The velocities
-  !** are drawn per atom, without regard to the constraints: remove the components along
-  !** the bonds of every rigid molecule, then rescale all velocities to the requested
-  !** temperature using the constrained number of degrees of freedom (three fewer per
-  !** rigid molecule). Neither step changes the total linear momentum.
-  !** rx_g.. are the starting positions as left by rigid_init (molecules whole).
-  module subroutine rigid_start_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
+  !** Called on rank 0. Removes, from a set of global velocities, the components along
+  !** the bonds of every rigid molecule. The total linear momentum is unchanged, and the
+  !** velocities are not rescaled: per-atom Maxwell-Boltzmann velocities become the
+  !** Maxwell-Boltzmann velocities of rigid bodies. Does nothing when there are no rigid
+  !** molecules.
+  !** rx_g.. are the global positions at which the velocities will be used, with each
+  !** molecule whole: as left by rigid_init at start-up, or from gather_positions during
+  !** a run (the three atoms of a molecule are local on one rank and share one periodic
+  !** image). For velocities drawn during a run, e.g. the momentum refresh of hybrid
+  !** Monte Carlo:
+  !**     call mtk%gather_positions(comm,rx,ry,rz)            (all ranks)
+  !**     if(myrank==0)then
+  !**       call mtk%generate_velocities(vx,vy,vz)
+  !**       call mtk%constrain_velocities(rx,ry,rz,vx,vy,vz)
+  !**     end if
+  !**     call mtk%scatter_velocities(comm,vx,vy,vz)          (all ranks)
+  module subroutine constrain_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
     class(mtk_object), intent(in) :: mtk
     real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
     real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
 
-    integer :: m, i, g(3), ndof
-    real(dp) :: a(3), b(3), c(3), va(3), vb(3), vc(3), ke, target_ke, scale
+    integer :: m, g(3)
+    real(dp) :: a(3), b(3), c(3), va(3), vb(3), vc(3)
 
     if(nrigid == 0 .or. .not. rigid_constrain)return
 
@@ -264,6 +273,27 @@ contains
       vx_g(g(2))=real(vb(1),pr);  vy_g(g(2))=real(vb(2),pr);  vz_g(g(2))=real(vb(3),pr)
       vx_g(g(3))=real(vc(1),pr);  vy_g(g(3))=real(vc(2),pr);  vz_g(g(3))=real(vc(3),pr)
     end do
+  end subroutine constrain_velocities
+
+  !=====================================================================================
+  !** Called on rank 0 on the global starting velocities, after generate_velocities and
+  !** zero_linear_momentum and before they are scattered to the ranks. The velocities
+  !** are drawn per atom, without regard to the constraints: remove the components along
+  !** the bonds of every rigid molecule, then rescale all velocities to the requested
+  !** temperature using the constrained number of degrees of freedom (three fewer per
+  !** rigid molecule). Neither step changes the total linear momentum.
+  !** rx_g.. are the starting positions as left by rigid_init (molecules whole).
+  module subroutine rigid_start_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
+
+    integer :: i, ndof
+    real(dp) :: ke, target_ke, scale
+
+    if(nrigid == 0 .or. .not. rigid_constrain)return
+
+    call mtk%constrain_velocities(rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
 
     ke=0._dp
     do i=1,mtk%NumberOfAtoms

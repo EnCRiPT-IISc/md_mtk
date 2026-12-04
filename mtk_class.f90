@@ -45,6 +45,7 @@ module mtk_class
     procedure :: generate_velocities
     procedure :: scatter_velocities
     procedure :: gather_positions
+    procedure :: constrain_velocities
     procedure :: get_energy
     procedure :: init_snapshot
     procedure :: save_snapshot
@@ -82,9 +83,11 @@ module mtk_class
     integer :: nlocal
     integer, dimension(:), allocatable :: AtomId
     real(pr), dimension(:), allocatable :: rx, ry, rz  !** Position
-    !** accelerations
-    real(pr), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
+    !** accelerations (same kind as in mtk_object, so that a restore is exact)
+    real(dp), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
     real(dp) :: ePot(6)  !** Potential Energy
+    !** displacement of each local atom since the last neighbor-list build
+    real(pr), dimension(:), allocatable :: dx, dy, dz
   end type mtk_snapshot
 
   !============================================================================================================
@@ -258,6 +261,12 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine settle_velocities
 
+    module subroutine constrain_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+      real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
+    end subroutine constrain_velocities
+
     module subroutine rigid_start_velocities(mtk,rx_g,ry_g,rz_g,vx_g,vy_g,vz_g)
       class(mtk_object), intent(in) :: mtk
       real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
@@ -342,7 +351,7 @@ module mtk_class
   private :: ghost_update, ghost_update_bonded, build_atom_index_map
   private :: set_bonded_ghost_range, check_bonded_ghosts
   private :: rigid_init, rigid_report, build_rigid_local
-  private :: settle_positions, settle_velocities, rigid_start_velocities
+  private :: settle_positions, settle_velocities, rigid_start_velocities, constrain_velocities
   private :: build_bonded_list, Initialize_spme4
   private :: compute_forces_pair, compute_forces_spme4, compute_forces_bond
   private :: compute_forces_angle, compute_forces_dihedral, compute_forces_improper

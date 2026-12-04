@@ -71,7 +71,7 @@ Both defined in `consts.f90`.
 
 | File | Role |
 |------|------|
-| `main.f90` | Entry point — calls `mtk%init` then `mtk%nve_run` |
+| `main.f90` | Entry point — calls `mtk%init`, then either `mtk%nve_run` (plain MD, commented out at present) or the hybrid Monte Carlo loop |
 | `mtk_class.f90` | Top-level module: defines `mtk_object`, `neighbor_list`, `mtk_snapshot`; all procedure interfaces live here |
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
 | `integrate.f90` | Submodule: RESPA velocity-Verlet NVE integrator (`nve_run`) |
@@ -83,7 +83,7 @@ Both defined in `consts.f90`.
 | `settle_kern.f90` | Module `settle_kernels`: the SETTLE arithmetic for one molecule, in double precision, no dependence on the rest of the code |
 | `test_settle.f90` | Standalone test of the kernels (`make test_settle && ./test_settle`) |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
-| `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` |
+| `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` (for hybrid Monte Carlo) |
 | `forcefield.f90` | FF parameter tables loaded from `forcefield.json` |
 | `consts.f90` | Physical constants and unit conversion factors |
 | `random.f90` | RNG utilities |
@@ -115,9 +115,15 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - Arithmetic is in `real64` on coordinates relative to the old oxygen position; bond lengths are held to about 2e-6 Å, the precision of the `real32` position arrays.
 - `settle_positions` does not use the drifted `real32` positions. It puts the old molecule exactly on its template, redoes the drift in double precision, and feeds only that constraint displacement into the velocities. Correcting the stored 1e-6 Å rounding error directly would divide it by the time step and kick the velocities at random every step; with RESPA inner steps of 0.125 fs that heated the system by 2.4 kcal/mol per ps.
 - Exclusions: `build_bonded_list` adds the three atom pairs of each rigid water, so the pair lists and the SPME intramolecular correction treat them like bonded pairs.
-- Starting velocities: on rank 0, right after `generate_velocities` and `zero_linear_momentum` and before the scatter, `rigid_start_velocities` projects the global velocities onto the constraints and rescales them to the target temperature with `3N - 3*nrigid - 3` degrees of freedom. It must come after the momentum removal, which changes O and H velocities by different amounts. The starting velocities do not depend on the number of ranks.
+- Starting velocities: on rank 0, right after `generate_velocities` and `zero_linear_momentum` and before the scatter, `rigid_start_velocities` projects the global velocities onto the constraints (`constrain_velocities`) and rescales them to the target temperature with `3N - 3*nrigid - 3` degrees of freedom. It must come after the momentum removal, which changes O and H velocities by different amounts. The starting velocities do not depend on the number of ranks.
+- Velocities drawn during a run (hybrid Monte Carlo): `gather_positions` on all ranks, then on rank 0 `generate_velocities` and `constrain_velocities(rx,ry,rz,vx,vy,vz)`, then `scatter_velocities`. `constrain_velocities` only projects; it does not rescale and does nothing without rigid molecules.
 - Test hook: `MDMTK_RIGID_NO_CONSTRAINT=1` keeps whole-molecule ownership but applies no constraint. With the molecules' bonds and angles also in the input, it must reproduce the flexible run.
 - Not implemented: massless sites (TIP4P/TIP5P), constraints on other molecules, the constraint virial.
+
+### Hybrid Monte Carlo and snapshots (`main.f90`, `snapshot_class.f90`)
+- Loop in `main.f90`: `get_energy`, `nve_run(nsteps)`, `get_energy`, Metropolis test on the change in total energy (rank 0, result broadcast), then `save_snapshot` (accepted) or `restore_snapshot` (rejected), then new velocities. The velocities are neither rescaled nor stripped of their net momentum: the test needs Maxwell-Boltzmann momenta.
+- `mtk_snapshot` holds, for each rank's local atoms: IDs, positions, the six acceleration columns (`real64`, as in `mtk_object`), `ePot`, and the neighbor-list displacement counters `nlist%dx/dy/dz`. Velocities are not saved.
+- `restore_snapshot` does not migrate (the saved accelerations must stay aligned with the atoms) and does not recompute forces. It rebuilds ghosts, index maps, the rigid list and the neighbor lists, then puts the saved displacement counters back, because `nlist%create` zeroes them while the atoms have already moved since they were last inside their owner's sub-domain.
 
 ### RESPA integrator (`integrate.f90`)
 - Multi-timescale velocity-Verlet. Force components are indexed 1–6 corresponding to the six `respa` level factors from `input.json`.
