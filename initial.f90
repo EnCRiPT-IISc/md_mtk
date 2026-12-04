@@ -272,9 +272,9 @@ contains
     character(len=*), intent(in), optional :: filename
 
     real(pr), dimension(:), allocatable :: rx_g, ry_g, rz_g
-    integer, dimension(:), allocatable :: bonds_v, angles_v, dihedrals_v, impropers_v
+    integer, dimension(:), allocatable :: bonds_v, angles_v, dihedrals_v, impropers_v, rigid_v
     character(len=:), allocatable :: output_file
-    logical :: has_bonds, has_angles, has_dihedrals, has_impropers, more
+    logical :: has_bonds, has_angles, has_dihedrals, has_impropers, has_rigid, more
     integer :: i, funit, idx, n
     type(json_file) :: json
     type(json_core) :: jCore
@@ -307,18 +307,22 @@ contains
       tag = 'Bonds'
       call jCore%get(p0, tag, bonds_v, is_found)
       has_bonds = is_found .and. allocated(bonds_v)
+      if (has_bonds) has_bonds = size(bonds_v) > 0
 
       tag = 'Angles'
       call jCore%get(p0, tag, angles_v, is_found)
       has_angles = is_found .and. allocated(angles_v)
+      if (has_angles) has_angles = size(angles_v) > 0
 
       tag = 'Dihedrals'
       call jCore%get(p0, tag, dihedrals_v, is_found)
       has_dihedrals = is_found .and. allocated(dihedrals_v)
+      if (has_dihedrals) has_dihedrals = size(dihedrals_v) > 0
 
       tag = 'Impropers'
       call jCore%get(p0, tag, impropers_v, is_found)
       has_impropers = is_found .and. allocated(impropers_v)
+      if (has_impropers) has_impropers = size(impropers_v) > 0
 
       call json%destroy()
 
@@ -328,7 +332,18 @@ contains
       write(funit,'(a,f16.6,a)') '"Box length"  :           ', mtk%box, ','
       write(funit,'(a)') '"Positions"   :   ['
 
-      more = has_bonds .or. has_angles .or. has_dihedrals .or. has_impropers
+      !** rigid waters (4 integers per entry: template, O, H1, H2), from the lists read
+      !** at start-up. With them the file can be used as the config of a new run.
+      has_rigid = nrigid > 0
+      if (has_rigid) then
+        allocate(rigid_v(4*nrigid))
+        do i = 1, nrigid
+          rigid_v(4*i-3) = rigid_tmpl(i)
+          rigid_v(4*i-2:4*i) = rigid_atoms(:,i)
+        end do
+      end if
+
+      more = has_bonds .or. has_angles .or. has_dihedrals .or. has_impropers .or. has_rigid
       do i = 1, mtk%NumberOfAtoms - 1
         write(funit,'(3x,i2,a,3(f16.6,a))') &
           mtk%AtomType(i), ',', rx_g(i), ',', ry_g(i), ',', rz_g(i), ','
@@ -342,79 +357,43 @@ contains
           mtk%AtomType(n), ',', rx_g(n), ',', ry_g(n), ',', rz_g(n), ']'
       end if
 
-      !** Bonds (3 integers per entry: type, atom1, atom2)
-      if (has_bonds) then
-        more = has_angles .or. has_dihedrals .or. has_impropers
-        write(funit,'(a)') '"Bonds"   :   ['
-        n = size(bonds_v) / 3
-        do i = 1, n - 1
-          write(funit,'(3x,3(i7,a))') bonds_v(3*i-2), ',', bonds_v(3*i-1), ',', bonds_v(3*i), ','
-        end do
-        if (more) then
-          write(funit,'(3x,3(i7,a))') bonds_v(3*n-2), ',', bonds_v(3*n-1), ',', bonds_v(3*n), '],'
-        else
-          write(funit,'(3x,3(i7,a))') bonds_v(3*n-2), ',', bonds_v(3*n-1), ',', bonds_v(3*n), ']'
-        end if
-      end if
-
-      !** Angles (4 integers per entry: type, atom1, atom2, atom3)
-      if (has_angles) then
-        more = has_dihedrals .or. has_impropers
-        write(funit,'(a)') '"Angles"   :   ['
-        n = size(angles_v) / 4
-        do i = 1, n - 1
-          write(funit,'(3x,4(i7,a))') &
-            angles_v(4*i-3), ',', angles_v(4*i-2), ',', angles_v(4*i-1), ',', angles_v(4*i), ','
-        end do
-        if (more) then
-          write(funit,'(3x,4(i7,a))') &
-            angles_v(4*n-3), ',', angles_v(4*n-2), ',', angles_v(4*n-1), ',', angles_v(4*n), '],'
-        else
-          write(funit,'(3x,4(i7,a))') &
-            angles_v(4*n-3), ',', angles_v(4*n-2), ',', angles_v(4*n-1), ',', angles_v(4*n), ']'
-        end if
-      end if
-
-      !** Dihedrals (5 integers per entry: type, atom1, atom2, atom3, atom4)
-      if (has_dihedrals) then
-        more = has_impropers
-        write(funit,'(a)') '"Dihedrals"   :   ['
-        n = size(dihedrals_v) / 5
-        do i = 1, n - 1
-          write(funit,'(3x,5(i7,a))') &
-            dihedrals_v(5*i-4), ',', dihedrals_v(5*i-3), ',', dihedrals_v(5*i-2), ',', &
-            dihedrals_v(5*i-1), ',', dihedrals_v(5*i), ','
-        end do
-        if (more) then
-          write(funit,'(3x,5(i7,a))') &
-            dihedrals_v(5*n-4), ',', dihedrals_v(5*n-3), ',', dihedrals_v(5*n-2), ',', &
-            dihedrals_v(5*n-1), ',', dihedrals_v(5*n), '],'
-        else
-          write(funit,'(3x,5(i7,a))') &
-            dihedrals_v(5*n-4), ',', dihedrals_v(5*n-3), ',', dihedrals_v(5*n-2), ',', &
-            dihedrals_v(5*n-1), ',', dihedrals_v(5*n), ']'
-        end if
-      end if
-
-      !** Impropers (5 integers per entry: type, atom1, atom2, atom3, atom4)
-      if (has_impropers) then
-        write(funit,'(a)') '"Impropers"   :   ['
-        n = size(impropers_v) / 5
-        do i = 1, n - 1
-          write(funit,'(3x,5(i7,a))') &
-            impropers_v(5*i-4), ',', impropers_v(5*i-3), ',', impropers_v(5*i-2), ',', &
-            impropers_v(5*i-1), ',', impropers_v(5*i), ','
-        end do
-        write(funit,'(3x,5(i7,a))') &
-          impropers_v(5*n-4), ',', impropers_v(5*n-3), ',', impropers_v(5*n-2), ',', &
-          impropers_v(5*n-1), ',', impropers_v(5*n), ']'
-      end if
+      !** integer sections, one entry per line; the last argument says whether another
+      !** section follows
+      if (has_bonds)     call write_section('Bonds', bonds_v, 3, has_angles .or. has_dihedrals .or. has_impropers .or. has_rigid)
+      if (has_angles)    call write_section('Angles', angles_v, 4, has_dihedrals .or. has_impropers .or. has_rigid)
+      if (has_dihedrals) call write_section('Dihedrals', dihedrals_v, 5, has_impropers .or. has_rigid)
+      if (has_impropers) call write_section('Impropers', impropers_v, 5, has_rigid)
+      if (has_rigid)     call write_section('Rigid waters', rigid_v, 4, .false.)
 
       write(funit,'(a)') '}'
       close(funit)
     end if
 
     deallocate(rx_g, ry_g, rz_g)
+
+  contains
+
+    !** Writes "name" : [ ... ] with width integers per line
+    subroutine write_section(name, v, width, more_follow)
+      character(len=*), intent(in) :: name
+      integer, dimension(:), intent(in) :: v
+      integer, intent(in) :: width
+      logical, intent(in) :: more_follow
+      integer :: k, m, nrec
+
+      write(funit,'(3a)') '"', name, '"   :   ['
+      nrec = size(v) / width
+      do k = 1, nrec
+        if (k < nrec) then
+          write(funit,'(3x,*(i7,a))') (v(width*(k-1)+m), ',', m = 1, width)
+        else if (more_follow) then
+          write(funit,'(3x,*(i7,a))') (v(width*(k-1)+m), ',', m = 1, width-1), v(width*k), '],'
+        else
+          write(funit,'(3x,*(i7,a))') (v(width*(k-1)+m), ',', m = 1, width-1), v(width*k), ']'
+        end if
+      end do
+    end subroutine write_section
+
   end subroutine write_config
 
 end submodule initial
