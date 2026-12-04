@@ -40,6 +40,7 @@ submodule(mtk_class) forces
   integer, allocatable :: xfer_req(:)
   integer, parameter :: TAG_SPREAD = 201, TAG_FIELD = 202
 
+  !** Pair kernels written in C; bodies in forces_avx.c
   interface
     subroutine forces_lj_avx(rx,ry,rz,box,rcutsq, &
         list,total,max_buf,ax,ay,az,ePot, &

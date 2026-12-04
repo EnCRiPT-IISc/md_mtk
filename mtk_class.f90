@@ -114,7 +114,12 @@ module mtk_class
   end type neighbor_list
 
   !============================================================================================================
+  !** Interfaces of the procedures defined in the submodules, grouped by the file that
+  !** holds the body of each procedure, in the order in which they appear in that file.
   interface
+    !----------------------------------------------------------------------------------------------------
+    ! initial.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine mtk_init(mtk,input_file,MPI_Communicator)
       class(mtk_object), intent(inout) :: mtk
       character(len=*), intent(in) :: input_file
@@ -139,11 +144,17 @@ module mtk_class
       character(len=*), intent(in), optional :: filename
     end subroutine write_config
 
+    !----------------------------------------------------------------------------------------------------
+    ! integrate.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine nve_run(mtk,n_steps)
       class(mtk_object), intent(inout) :: mtk
       integer, intent(in), optional :: n_steps
     end subroutine nve_run
 
+    !----------------------------------------------------------------------------------------------------
+    ! velocity.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine generate_velocities(mtk,vx,vy,vz)
       class(mtk_object), intent(inout) :: mtk
       real(pr), dimension(:), intent(out) :: vx, vy, vz
@@ -154,22 +165,13 @@ module mtk_class
       real(pr), dimension(:), intent(inout) :: vx, vy, vz
     end subroutine zero_linear_momentum
 
-    module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
-      class(mtk_object), intent(inout) :: mtk
-      integer, intent(in) :: MPI_Communicator
-      real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
-    end subroutine scatter_velocities
-
-    module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
-      class(mtk_object), intent(inout) :: mtk
-      integer, intent(in) :: MPI_Communicator
-      real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
-    end subroutine gather_positions
-
     module subroutine compute_kinetic_energy(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine compute_kinetic_energy
 
+    !----------------------------------------------------------------------------------------------------
+    ! snapshot_class.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine init_snapshot(mtk,snapshot)
       class(mtk_object), intent(in) :: mtk
       type(mtk_snapshot), intent(out) :: snapshot
@@ -185,6 +187,9 @@ module mtk_class
       type(mtk_snapshot), intent(in) :: snapshot
     end subroutine restore_snapshot
 
+    !----------------------------------------------------------------------------------------------------
+    ! mpi_domain.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine setup_mpi_domain(mtk,MPI_Communicator)
       class(mtk_object), intent(inout) :: mtk
       integer, intent(in) :: MPI_Communicator
@@ -207,19 +212,29 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine ghost_update
 
-    module subroutine build_atom_index_map(mtk)
-      class(mtk_object), intent(inout) :: mtk
-    end subroutine build_atom_index_map
-
     module subroutine ghost_update_bonded(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine ghost_update_bonded
 
-    module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
-      class(mtk_object), intent(in) :: mtk
-      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
-    end subroutine set_bonded_ghost_range
+    module subroutine build_atom_index_map(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine build_atom_index_map
 
+    module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
+      class(mtk_object), intent(inout) :: mtk
+      integer, intent(in) :: MPI_Communicator
+      real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
+    end subroutine scatter_velocities
+
+    module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(inout) :: mtk
+      integer, intent(in) :: MPI_Communicator
+      real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
+    end subroutine gather_positions
+
+    !----------------------------------------------------------------------------------------------------
+    ! settle.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine rigid_init(mtk,rx_g,ry_g,rz_g)
       class(mtk_object), intent(in) :: mtk
       real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
@@ -246,6 +261,14 @@ module mtk_class
     module subroutine rigid_start_velocities(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine rigid_start_velocities
+
+    !----------------------------------------------------------------------------------------------------
+    ! forces.f90
+    !----------------------------------------------------------------------------------------------------
+    module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    end subroutine set_bonded_ghost_range
 
     module subroutine check_bonded_ghosts(mtk)
       class(mtk_object), intent(in) :: mtk
@@ -287,9 +310,9 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine compute_forces_improper
 
-  end interface
-
-  interface
+    !----------------------------------------------------------------------------------------------------
+    ! neigh_list.f90
+    !----------------------------------------------------------------------------------------------------
     module subroutine nlist_init(nlist,mtk)
       class(neighbor_list), intent(inout) :: nlist
       type(mtk_object), intent(inout) :: mtk
