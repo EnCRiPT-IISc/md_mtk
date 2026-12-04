@@ -79,6 +79,9 @@ Both defined in `consts.f90`.
 | `forces_avx.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, native NEON 4-wide on aarch64, SSE 4-wide on x86) |
 | `mpi_domain.f90` | Submodule: 3D Cartesian domain decomp; ghost exchange and migration |
 | `neigh_list.f90` | Submodule: cell-list neighbor builder with skin criterion |
+| `settle.f90` | Submodule: rigid three-site water (input checks, local molecule list, SETTLE position and velocity stages) |
+| `settle_kern.f90` | Module `settle_kernels`: the SETTLE arithmetic for one molecule, in double precision, no dependence on the rest of the code |
+| `test_settle.f90` | Standalone test of the kernels (`make test_settle && ./test_settle`) |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
 | `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` |
 | `forcefield.f90` | FF parameter tables loaded from `forcefield.json` |
@@ -102,6 +105,19 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - All ghost and migration exchanges go through `exch_n`/`exch_r`/`exch_i`, which copy directly when a rank is its own neighbor (one domain along that dimension) and use `MPI_Sendrecv` otherwise. Self-messages are very slow with some MPI transports (Intel MPI with the `tcp` provider).
 - `domlo`/`domhi` (sub-domain bounds) are private module variables in `mtk_class.f90` so that both `mpi_domain` and `forces` can see them.
 - `local_index(gid)` / `ghost_index(gid)` — O(1) global-ID → local array index maps, rebuilt each step.
+
+### Rigid water (`settle.f90`, `settle_kern.f90`)
+- Input: a `"Rigid water"` template in `forcefield.json` (`r_OH`, `theta_HOH` in degrees) and a flat `"Rigid waters"` list in `config.json` with records `template, O, H1, H2`. Atoms of a rigid water must not appear in `Bonds`/`Angles`. Example in `SPC_E/`; `SPC_E/make_config.py` converts a flexible-water config.
+- **Whole-molecule ownership**: a rigid molecule belongs to the rank whose sub-domain contains its oxygen. `distribute_particles` and `migrate_particles` decide by the oxygen and move all three atoms together, with the same periodic shift. All three atoms are therefore local on one rank; the constraint needs no communication and no minimum image.
+- A hydrogen can lie up to `rigid_dmax` (O–H distance) outside its rank's sub-domain. The ghost extent in `mpi_domain.f90` and the SPME brick margin are widened by `rigid_dmax`; it is zero when there are no rigid molecules, and all results are then unchanged. The cell list needs no change because binning clamps positions to the grid.
+- `rigid_init` (start-up, before the decomposition) makes each molecule whole and places it exactly on its template, keeping centre of mass, plane and bisector; it aborts if an atom has to move more than 0.5 Å. `build_rigid_local` rebuilds the list of local index triples after every `build_atom_index_map`.
+- Integrator: `settle_positions` after the drift (analytic SETTLE, plus the matching velocity correction) and `settle_velocities` after the last half-kick (removes relative velocity along the bonds). Together they are the exact RATTLE step, so velocity Verlet stays time-reversible. Both run every inner RESPA iteration.
+- Arithmetic is in `real64` on coordinates relative to the old oxygen position; bond lengths are held to about 2e-6 Å, the precision of the `real32` position arrays.
+- `settle_positions` does not use the drifted `real32` positions. It puts the old molecule exactly on its template, redoes the drift in double precision, and feeds only that constraint displacement into the velocities. Correcting the stored 1e-6 Å rounding error directly would divide it by the time step and kick the velocities at random every step; with RESPA inner steps of 0.125 fs that heated the system by 2.4 kcal/mol per ps.
+- Exclusions: `build_bonded_list` adds the three atom pairs of each rigid water, so the pair lists and the SPME intramolecular correction treat them like bonded pairs.
+- Starting velocities are projected onto the constraints and rescaled to the target temperature with `3N - 3*nrigid - 3` degrees of freedom (`rigid_start_velocities`).
+- Test hook: `MDMTK_RIGID_NO_CONSTRAINT=1` keeps whole-molecule ownership but applies no constraint. With the molecules' bonds and angles also in the input, it must reproduce the flexible run.
+- Not implemented: massless sites (TIP4P/TIP5P), constraints on other molecules, the constraint virial.
 
 ### RESPA integrator (`integrate.f90`)
 - Multi-timescale velocity-Verlet. Force components are indexed 1–6 corresponding to the six `respa` level factors from `input.json`.

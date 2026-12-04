@@ -38,6 +38,14 @@ module forcefield
   type(bond_potential_object), dimension(:), allocatable :: BondPotential, AnglePotential, DihedralPotential, ImproperPotential
 
   !============================================================================================================
+  !** rigid three-site water templates (constrained with SETTLE)
+  type :: rigid_water_object
+    real(pr) :: r_OH=0._pr       !** O-H distance
+    real(pr) :: theta_HOH=0._pr  !** H-O-H angle in degrees
+  end type rigid_water_object
+  type(rigid_water_object), dimension(:), allocatable :: RigidWater
+
+  !============================================================================================================
 
   private :: pair_potential_object, bond_potential_object
   private :: ReadPairPotential, ReadBondPotential, ReadAnglePotential, ReadDihedralPotential, ReadImproperPotential
@@ -179,6 +187,23 @@ contains
         call jCore%get(p2,tag,ImproperPotential(i)%style,is_found)
         if(.not. is_found)call InputFileError(tag,forcefield_file)
         call ReadImproperPotential(jCore,p2,ImproperPotential(i))
+      end do
+    end if
+
+    tag="Rigid water"
+    call jCore%get(p0,tag,p1,is_found)
+    if(is_found)then
+      call jCore%info(p1,n_children=ntypes)
+      allocate(RigidWater(ntypes))
+      do i=1,ntypes
+        call jCore%get_child(p1,i,p2)
+
+        tag='r_OH'
+        call jCore%get(p2,tag,RigidWater(i)%r_OH,is_found)
+        if(.not. is_found)call InputFileError(tag,forcefield_file)
+        tag='theta_HOH'
+        call jCore%get(p2,tag,RigidWater(i)%theta_HOH,is_found)
+        if(.not. is_found)call InputFileError(tag,forcefield_file)
       end do
     end if
 

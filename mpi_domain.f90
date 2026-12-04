@@ -81,7 +81,9 @@ contains
         domhi(d) = domlo(d) + box/real(dims(d),pr)
       end do
 
-      rskin=mtk%rcut+mtk%neigh_skin
+      !** ghost extent; rigid_dmax (zero without rigid molecules) allows for atoms of
+      !** rigid molecules that lie outside the sub-domain of the rank that owns them
+      rskin=mtk%rcut+mtk%neigh_skin+rigid_dmax
       !** A domain thinner than rskin needs ghosts from beyond its nearest neighbor:
       !** use ceiling(rskin/width) hops in that dimension.
       !** Migration still moves an atom by at most one domain per rebuild, so the
@@ -139,7 +141,7 @@ contains
     class(mtk_object), intent(inout) :: mtk
     real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
 
-    integer :: i, r, ierr, owner, rcnt, max_buf
+    integer :: i, k, r, ierr, owner, rcnt, max_buf
     real(pr) :: extended_vol, domain_vol
     real(pr), allocatable :: sbuf(:,:,:)
     integer,  allocatable :: gbuf(:,:)
@@ -149,7 +151,7 @@ contains
     real(pr) :: rskin
 
     !** Buffer sized to domain + ghost shell on all faces, edges, and corners
-    rskin=mtk%rcut+mtk%neigh_skin
+    rskin=mtk%rcut+mtk%neigh_skin+rigid_dmax
     !** allocate local arrays for position and id
     extended_vol = product(domhi - domlo + 2._pr*rskin)
     max_buf = int(extended_vol*mtk%density,pr)*2
@@ -166,7 +168,10 @@ contains
         allocate(scnt(0:nprocs-1))
         scnt = 0
         do i = 1, NumberOfAtoms
-          owner = particle_owner(rx_g(i), ry_g(i), rz_g(i), box)
+          !** an atom of a rigid molecule goes where the molecule's first atom goes
+          k = i
+          if (rigid_of(i) /= 0) k = rigid_atoms(1,rigid_of(i))
+          owner = particle_owner(rx_g(k), ry_g(k), rz_g(k), box)
           scnt(owner) = scnt(owner) + 1
           sbuf(1,scnt(owner),owner) = rx_g(i)
           sbuf(2,scnt(owner),owner) = ry_g(i)
@@ -229,7 +234,7 @@ contains
     integer :: nb_lo, nb_hi, nrb_lo, nrb_hi, offb_lo, offb_hi, offr_lo, offr_hi, slot
     real(pr) :: rskin, rb
 
-    rskin=mtk%rcut+mtk%neigh_skin
+    rskin=mtk%rcut+mtk%neigh_skin+rigid_dmax
     !** depth of the shell refreshed by ghost_update_bonded
     rb=min(rbond,rskin)
     if(.not. allocated(ghost_fresh))allocate(ghost_fresh(size(mtk%rx)))
@@ -376,8 +381,13 @@ contains
   module subroutine migrate_particles(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: d, i, ns_lo, ns_hi, nr_lo, nr_hi, ierr, new_n
+    integer :: d, i, m, side, ns_lo, ns_hi, nr_lo, nr_hi, ierr, new_n
     logical  :: keep(size(mtk%rx))
+    real(pr) :: x
+    !** side (-1 low, 0 stay, +1 high) chosen by the first atom of each rigid molecule
+    integer, dimension(:), allocatable, save :: mol_side
+
+    if (nrigid > 0 .and. .not. allocated(mol_side)) allocate(mol_side(nrigid))
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, vx=>mtk%vx, vy=>mtk%vy, vz=>mtk%vz, &
       box=>mtk%box, AtomId=>mtk%AtomId, nlocal=>mtk%nlocal)
@@ -385,14 +395,38 @@ contains
       do d = 1, 3
         ns_lo = 0;  ns_hi = 0
         keep(1:nlocal) = .true.
+        !** A rigid molecule moves as a whole, decided by its first atom (the oxygen).
+        !** All its atoms are local, so every molecule on this rank gets a decision.
+        if (nrigid > 0) then
+          do i = 1, nlocal
+            m = rigid_of(AtomId(i))
+            if (m == 0) cycle
+            if (rigid_atoms(1,m) /= AtomId(i)) cycle
+            x = get_coord(rx,ry,rz,i,d)
+            mol_side(m) = 0
+            if (x < domlo(d)) then
+              mol_side(m) = -1
+            else if (x >= domhi(d)) then
+              mol_side(m) = 1
+            end if
+          end do
+        end if
         do i = 1, nlocal
-          if (get_coord(rx,ry,rz,i,d) < domlo(d)) then
+          x = get_coord(rx,ry,rz,i,d)
+          side = 0
+          if (x < domlo(d)) then
+            side = -1
+          else if (x >= domhi(d)) then
+            side = 1
+          end if
+          if (rigid_of(AtomId(i)) /= 0) side = mol_side(rigid_of(AtomId(i)))
+          if (side < 0) then
             ns_lo = ns_lo + 1
             slo_m(:,ns_lo) = [rx(i),ry(i),rz(i),vx(i),vy(i),vz(i)]
             gslo_m(ns_lo)  = AtomId(i)
             if (coords(d) == 0) slo_m(d,ns_lo) = slo_m(d,ns_lo) + box
             keep(i) = .false.
-          else if (get_coord(rx,ry,rz,i,d) >= domhi(d)) then
+          else if (side > 0) then
             ns_hi = ns_hi + 1
             shi_m(:,ns_hi) = [rx(i),ry(i),rz(i),vx(i),vy(i),vz(i)]
             gshi_m(ns_hi)  = AtomId(i)

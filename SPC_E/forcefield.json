@@ -1,0 +1,8 @@
+{
+"Atom type"       : [{"Name" : "O", "Mass" : 15.9994, "Charge" :  -0.8476},
+                     {"Name" : "H", "Mass" :  1.008,  "Charge" :   0.4238}],
+"Pair potential"  : [{"Pair": ["O", "O"], "pair_style": "lj",   "sigma": 3.166, "epsilon": 0.1553},
+                     {"Pair": ["O", "H"], "pair_style": "coul"},
+                     {"Pair": ["H", "H"], "pair_style": "coul"}],
+"Rigid water"     : [{"Name" : "SPC/E", "r_OH" : 1.0, "theta_HOH" : 109.47}]
+}

@@ -211,6 +211,33 @@ module mtk_class
       real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
     end subroutine set_bonded_ghost_range
 
+    module subroutine rigid_init(mtk,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
+    end subroutine rigid_init
+
+    module subroutine rigid_report(mtk)
+      class(mtk_object), intent(in) :: mtk
+    end subroutine rigid_report
+
+    module subroutine build_rigid_local(mtk)
+      class(mtk_object), intent(in) :: mtk
+    end subroutine build_rigid_local
+
+    module subroutine settle_positions(mtk,rx_old,ry_old,rz_old,dt_in)
+      class(mtk_object), intent(inout) :: mtk
+      real(pr), dimension(:), intent(in) :: rx_old, ry_old, rz_old
+      real(pr), intent(in) :: dt_in
+    end subroutine settle_positions
+
+    module subroutine settle_velocities(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine settle_velocities
+
+    module subroutine rigid_start_velocities(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine rigid_start_velocities
+
     module subroutine check_bonded_ghosts(mtk)
       class(mtk_object), intent(in) :: mtk
     end subroutine check_bonded_ghosts
@@ -295,6 +322,21 @@ module mtk_class
   !** rbond is set by set_bonded_ghost_range; ghost_fresh is filled by ghost_exchange.
   real(pr), private :: rbond=huge(1._pr)
   logical, dimension(:), allocatable, private :: ghost_fresh
+
+  !** Rigid three-site water molecules (SETTLE, see settle.f90). A rigid molecule is
+  !** owned as a whole by the rank whose sub-domain contains its first atom (the oxygen).
+  !**   rigid_atoms(1:3,m) : global IDs of O, H1, H2 of molecule m
+  !**   rigid_tmpl(m)      : its "Rigid water" template in the forcefield file
+  !**   rigid_of(gid)      : molecule that atom gid belongs to, 0 if none
+  !**   rigid_dmax         : largest distance of an atom from the oxygen that owns it;
+  !**                        the ghost shell and the SPME brick are widened by it
+  !**   rigid_loc(1:3,n)   : local indices of the atoms of the n-th molecule on this
+  !**                        rank, rigid_loc(4,n) its template (build_rigid_local)
+  integer, private :: nrigid=0, nrigid_loc=0
+  integer, dimension(:,:), allocatable, private :: rigid_atoms, rigid_loc
+  integer, dimension(:), allocatable, private :: rigid_tmpl, rigid_of
+  real(pr), private :: rigid_dmax=0._pr
+  logical, private :: rigid_constrain=.true.
 
 contains
   subroutine get_energy(mtk,pe,ke)

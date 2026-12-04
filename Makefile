@@ -30,7 +30,7 @@
  LIB = libmd_mtk.dylib
 # (also replace -shared with -dynamiclib in the ${LIB} rule below)
 
-OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o
+OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o settle_kern.o settle.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o
 PROG=simulate
 LIB=libmd_mtk.so
 
@@ -42,6 +42,10 @@ ${PROG}: ${OBJECTS} main.o
 
 ${LIB}: ${OBJECTS} 
 	${FC} ${OPT_FLAG} ${LIB_FLAG} -shared -o ${LIB} ${OBJECTS}
+
+# standalone check of the SETTLE kernels: make test_settle && ./test_settle
+test_settle: test_settle.f90 consts.o settle_kern.o
+	${FC} ${F90_FLAG} ${INCLUDE_FLAG} test_settle.f90 consts.o settle_kern.o -o test_settle
 
 forces_avx.o: forces_avx.c
 	$(CC) $(C_FLAG) -c -fPIC $<
@@ -56,6 +60,8 @@ velocity.o: mtk_class.o consts.o random.o forcefield.o
 forces.o: mtk_class.o consts.o forcefield.o utils.o fftw3_mod.o forces_avx.o
 neigh_list.o: mtk_class.o consts.o
 mpi_domain.o: mtk_class.o consts.o
+settle.o: mtk_class.o consts.o forcefield.o settle_kern.o
+settle_kern.o: consts.o
 snapshot_class.o: mtk_class.o
 mtk_class.o: consts.o
 forcefield.o: consts.o utils.o
@@ -65,5 +71,5 @@ consts.o:
 fftw3_mod.o:
  
 clean:
-	rm -f *.smod *.mod *.o *.so *.dylib simulate
+	rm -f *.smod *.mod *.o *.so *.dylib simulate test_settle
 

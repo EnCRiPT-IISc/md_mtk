@@ -56,6 +56,7 @@ contains
 
     call mtk%ghost_exchange
     call mtk%build_atom_index_map
+    call build_rigid_local(mtk)
     call nlist%create(mtk)
 
   end subroutine restore_snapshot

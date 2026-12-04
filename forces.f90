@@ -333,6 +333,14 @@ contains
 
     call json%destroy()
 
+    !** A constrained molecule must not also have bonded terms
+    if(nrigid > 0 .and. rigid_constrain)then
+      if(allocated(Bond))call no_rigid(Bond,'Bonds')
+      if(allocated(Angle))call no_rigid(Angle,'Angles')
+      if(allocated(Dihedral))call no_rigid(Dihedral,'Dihedrals')
+      if(allocated(Improper))call no_rigid(Improper,'Impropers')
+    end if
+
     !** Excluded pairs: both atoms of a bond, the end atoms of an angle and the end atoms
     !** of a dihedral. Pass 1 counts entries per atom (duplicates included) to size excl;
     !** pass 2 fills the lists, sorted and without duplicates.
@@ -360,6 +368,12 @@ contains
           end do
         end do
       end if
+      !** the three atom pairs of each rigid water
+      do j=1,nrigid
+        call add_pair(rigid_atoms(1,j),rigid_atoms(2,j))
+        call add_pair(rigid_atoms(1,j),rigid_atoms(3,j))
+        call add_pair(rigid_atoms(2,j),rigid_atoms(3,j))
+      end do
       if(pass == 1)then
         allocate(excl(max(1,maxval(nexcl)),n_atoms))
         excl=0
@@ -380,6 +394,22 @@ contains
     end do
 
   contains
+
+    subroutine no_rigid(list,name)
+      type(BondedAtomsList), dimension(:), intent(in) :: list
+      character(len=*), intent(in) :: name
+      integer :: t, n
+      do t=1,size(list)
+        do n=1,list(t)%Total
+          if(any(rigid_of(list(t)%AtomNumber(:,n)) /= 0))then
+            write(*,'(3a,i0,a)')' ERROR: "',name,'" in the config file contains atom ', &
+              maxval(list(t)%AtomNumber(:,n),mask=rigid_of(list(t)%AtomNumber(:,n)) /= 0), &
+              ', which belongs to a rigid water'
+            error stop
+          end if
+        end do
+      end do
+    end subroutine no_rigid
 
     subroutine add_pair(a1,a2)
       integer, intent(in) :: a1, a2
@@ -476,7 +506,9 @@ contains
     !** reaches 3 cells below it. Atoms can leave the sub-domain between neighbor-list
     !** rebuilds by the displacement that triggers a rebuild (see nlist_update); half a
     !** grid spacing is added on top of that.
-    margin = 0.5_pr*neigh_skin + 0.5_pr*box/real(Kf,pr)
+    !** An atom of a rigid molecule can also lie up to rigid_dmax outside the sub-domain
+    !** of the rank that owns it.
+    margin = 0.5_pr*neigh_skin + 0.5_pr*box/real(Kf,pr) + rigid_dmax
     do d = 1, 3
       glo = floor(real(Kf,pr)*(domlo(d)-margin)/box) - 3
       ghi = floor(real(Kf,pr)*(domhi(d)+margin)/box)

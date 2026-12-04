@@ -75,6 +75,9 @@ contains
           rx(1:nlocal)=rx(1:nlocal)+dt*vx(1:nlocal)/respa_steps
           ry(1:nlocal)=ry(1:nlocal)+dt*vy(1:nlocal)/respa_steps
           rz(1:nlocal)=rz(1:nlocal)+dt*vz(1:nlocal)/respa_steps
+          !** rigid molecules, position stage: constrained positions and the matching
+          !** velocity correction
+          call settle_positions(mtk,rx_old,ry_old,rz_old,dt/real(respa_steps,pr))
           nlist%dx(1:nlocal)=nlist%dx(1:nlocal)+(rx(1:nlocal)-rx_old)
           nlist%dy(1:nlocal)=nlist%dy(1:nlocal)+(ry(1:nlocal)-ry_old)
           nlist%dz(1:nlocal)=nlist%dz(1:nlocal)+(rz(1:nlocal)-rz_old)
@@ -126,6 +129,8 @@ contains
             vy(1:nlocal)=vy(1:nlocal)+dth*ay(1:nlocal,6)*respa_factor(6)
             vz(1:nlocal)=vz(1:nlocal)+dth*az(1:nlocal,6)*respa_factor(6)
           end if
+          !** rigid molecules, velocity stage: no relative velocity along the bonds
+          call settle_velocities(mtk)
 
         end do
 

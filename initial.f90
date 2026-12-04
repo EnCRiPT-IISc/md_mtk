@@ -30,14 +30,18 @@ contains
     !** Configuration
     !** read positions, bonded atoms list and special bond list
     call mtk%read_config(config_file,rx_g,ry_g,rz_g)
+    !** rigid molecules: check, make whole and place on their templates
+    call rigid_init(mtk,rx_g,ry_g,rz_g)
     call build_bonded_list(config_file,mtk%NumberOfAtoms,nlist%nexcl,nlist%excl)
 
     !** Set up domain decomposition
     call setup_mpi_domain(mtk,MPI_Communicator)
+    call rigid_report(mtk)
     call distribute_particles(mtk,rx_g,ry_g,rz_g)
     call set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
     call ghost_exchange(mtk)
     call build_atom_index_map(mtk)
+    call build_rigid_local(mtk)
     call check_bonded_ghosts(mtk)
 
     !** Initialize neighbor list
@@ -53,6 +57,8 @@ contains
       call mtk%zero_linear_momentum(vx_g,vy_g,vz_g)
     end if
     call mtk%scatter_velocities(MPI_Communicator,vx_g,vy_g,vz_g)
+    !** rigid molecules: velocities consistent with the constraints
+    call rigid_start_velocities(mtk)
 
     !-----------------------------------------------------------------------------------------------------
     !** Compute initial energy and forces
@@ -192,10 +198,11 @@ contains
     type(json_value), pointer :: p0
     logical :: is_found
     character(len=lstrlen) :: tag
-    integer :: i
+    integer :: i, m
 
     real(pr), dimension(:), allocatable :: r_vec 
     real(pr), dimension(:,:), allocatable :: r_mat
+    integer, dimension(:), allocatable :: i_vec
 
     call json%initialize(case_sensitive_keys=.false.)
     call json%load_file(trim(config_file))
@@ -230,6 +237,32 @@ contains
       ry_g(i)=ry_g(i)-mtk%box*anint(ry_g(i)*mtk%boxinv)
       rz_g(i)=rz_g(i)-mtk%box*anint(rz_g(i)*mtk%boxinv)
     end do
+
+    !** Rigid three-site water molecules: records of (template, O, H1, H2)
+    allocate(rigid_of(mtk%NumberOfAtoms))
+    rigid_of=0
+    nrigid=0
+    tag="Rigid waters"
+    call jCore%get(p0,tag,i_vec,is_found)
+    if(is_found)then
+      if(mod(size(i_vec),4) /= 0)error stop '"Rigid waters": expected records of 4 integers (template, O, H1, H2)'
+      nrigid=size(i_vec)/4
+      allocate(rigid_atoms(3,nrigid), rigid_tmpl(nrigid))
+      do m=1,nrigid
+        rigid_tmpl(m)=i_vec(4*m-3)
+        rigid_atoms(:,m)=i_vec(4*m-2:4*m)
+        if(any(rigid_atoms(:,m) < 1) .or. any(rigid_atoms(:,m) > mtk%NumberOfAtoms))then
+          write(*,'(a,i0,a)')' ERROR: "Rigid waters" record ',m,': atom number out of range'
+          error stop
+        end if
+        if(any(rigid_of(rigid_atoms(:,m)) /= 0) .or. rigid_atoms(1,m) == rigid_atoms(2,m) .or. &
+           rigid_atoms(1,m) == rigid_atoms(3,m) .or. rigid_atoms(2,m) == rigid_atoms(3,m))then
+          write(*,'(a,i0,a)')' ERROR: "Rigid waters" record ',m,': an atom appears more than once'
+          error stop
+        end if
+        rigid_of(rigid_atoms(:,m))=m
+      end do
+    end if
     call json%destroy()
     
   end subroutine read_config

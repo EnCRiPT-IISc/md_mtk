@@ -2,4 +2,5 @@
 *.mod
 *.smod
 simulate
+test_settle
 sim.log
