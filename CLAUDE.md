@@ -6,13 +6,17 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 ## Build & run
 
 ```bash
-make                        # builds ./simulate and libmd_mtk.dylib (-O3 -march=native)
+make                        # builds ./simulate and the shared library (libmd_mtk.dylib on macOS, libmd_mtk.so on Linux)
+make info                   # shows the system, compiler, flags and paths in use
+make install                # copies md_mtk.mod and the library under PREFIX (default ~/.local)
 make clean                  # removes *.o *.mod *.smod *.so *.dylib simulate
 ./simulate                  # nprocs=1 (direct, no mpirun)
 mpirun -n 4 ./simulate      # multi-rank
 ```
 
-Compiler: `mpifort` / `mpicc`. External dependencies: FFTW3, jsonfortran (under `~/.local` and `/opt/homebrew`).
+One `Makefile` serves both machines. It picks its settings from `uname` and the variable `COMPILER`: macOS with `gnu` (`mpifort`/`mpicc`, Open MPI) and Linux with `intel` (`mpiifx`/`mpiicx`, Intel MPI). gfortran on Linux is not offered because Intel MPI has no `mpi_f08` module for it. Machine-specific paths and flags go in an untracked `Makefile.local` (for example `FFTW_DIR`, `JSON_INC`, `JSON_LIB`, `EXTRA_F_FLAG`), not in the `Makefile`.
+
+External dependencies: FFTW3 with MPI support, jsonfortran.
 
 Input files read at startup: `input.json`, `config.json`, `forcefield.json`.
 Output written to `sim.log` (appended, not overwritten — delete before a fresh run).

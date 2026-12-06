@@ -4,3 +4,6 @@
 simulate
 test_settle
 sim.log
+*.so
+*.dylib
+Makefile.local

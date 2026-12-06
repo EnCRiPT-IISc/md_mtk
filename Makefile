@@ -1,55 +1,104 @@
-# ── Intel oneAPI / Linux x86-64 ──────────────────────────────────────────────────────
-#OPT_FLAG=-O0 -check bounds
-# OPT_FLAG=-O3 -xHOST -ffast-math -no-prec-div -fp-model=fast -align array64byte -mprefer-vector-width=512 -flto -ftz
-# F90_FLAG= -fpp ${OPT_FLAG} ${EXTRA_F_FLAG}
-# INCLUDE_FLAG=-I ~/.local/include/ifx -I /usr/local/include
-# LIB_FLAG=-L ~/.local/lib -ljsonfortran -L /usr/local/lib -lfftw3_mpi -lfftw3 
+# MD-MTK: one Makefile for all supported machines.
 #
-# FC=mpiifx
-# CC=mpiicx
-# C_FLAG=-xHOST
-# C_FLAG=-O3 -xHost -ffast-math -fp-model=fast -mprefer-vector-width=512 -flto -ftz -qopt-prefetch=4 -fimf-use-svml=true ${EXTRA_C_FLAG}
- 
-# ── Gfortran / Linux x86-64 ────────────────────────────────────────────────────────────
-# OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
-# F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
-# INCLUDE_FLAG = -I ~/.local/include/gfortran -I /usr/local/include
-# LIB_FLAG  = -L ~/.local/lib -ljsonfortran -L /usr/local/lib -lfftw3_mpi -lfftw3
-# FC = mpif90
-# CC = mpicc
-# C_FLAG = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
+# The settings are chosen from the operating system (found with uname) and the compiler:
+#
+#     system    COMPILER   wrappers            library
+#     macOS     gnu        mpifort / mpicc     libmd_mtk.dylib
+#     Linux     intel      mpiifx / mpiicx     libmd_mtk.so
+#
+#   make                 build ./simulate and the library
+#   make info            show the settings in use
+#   make install         copy md_mtk.mod and the library (see PREFIX below)
+#   make clean
+#
+# gfortran on Linux is not offered: the code uses the mpi_f08 module, which Intel MPI does
+# not provide for gfortran.
+#
+# Anything particular to one machine (other paths, extra flags) goes in a file
+# Makefile.local next to this one. It is read if it exists and is not tracked by git, so
+# this file needs no local edits. Example Makefile.local:
+#     FFTW_DIR = /opt/fftw-3.3.10
+#     EXTRA_F_FLAG = -g
 
-# ── Apple Silicon / macOS (comment out the Intel block above, uncomment this) ─
- OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
- F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
- INCLUDE_FLAG = -I ~/.local/include -I /opt/homebrew/include
- LIB_FLAG  = -L ~/.local/lib -ljsonfortran -L /opt/homebrew/lib -lfftw3_mpi -lfftw3 -lm
- FC = mpifort
- CC = mpicc
- C_FLAG = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
- LIB = libmd_mtk.dylib
-# (also replace -shared with -dynamiclib in the ${LIB} rule below)
+UNAME ?= $(shell uname -s)
+
+ifeq (${UNAME},Darwin)
+  COMPILER ?= gnu
+else ifeq (${UNAME},Linux)
+  COMPILER ?= intel
+else
+  $(error unsupported system "${UNAME}": add a block for it in the Makefile)
+endif
+
+# ── macOS (Apple Silicon), gfortran + Open MPI ────────────────────────────────────────
+ifeq (${UNAME}-${COMPILER},Darwin-gnu)
+  FC = mpifort
+  CC = mpicc
+  JSON_INC ?= ${HOME}/.local/include
+  JSON_LIB ?= ${HOME}/.local/lib
+  FFTW_DIR ?= /opt/homebrew
+  OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
+  F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
+  C_FLAG    = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
+  MATH_LIB  = -lm
+  LIB         = libmd_mtk.dylib
+  SHARED_FLAG = -dynamiclib -install_name @rpath/libmd_mtk.dylib
+  # the linker needs the SDK location
+  export SDKROOT ?= $(shell xcrun --show-sdk-path)
+
+# ── Linux x86-64, Intel oneAPI (ifx, icx, Intel MPI) ──────────────────────────────────
+else ifeq (${UNAME}-${COMPILER},Linux-intel)
+  FC = mpiifx
+  CC = mpiicx
+  JSON_INC ?= ${HOME}/.local/include/ifx
+  JSON_LIB ?= ${HOME}/.local/lib
+  FFTW_DIR ?= /usr/local
+  # for debugging: make OPT_FLAG="-O0 -check bounds"
+  OPT_FLAG  = -O3 -xHOST -ffast-math -no-prec-div -fp-model=fast -align array64byte -mprefer-vector-width=512 -flto -ftz
+  F90_FLAG  = -fpp ${OPT_FLAG} ${EXTRA_F_FLAG}
+  C_FLAG    = -O3 -xHost -ffast-math -fp-model=fast -mprefer-vector-width=512 -flto -ftz -qopt-prefetch=4 -fimf-use-svml=true ${EXTRA_C_FLAG}
+  MATH_LIB  =
+  LIB         = libmd_mtk.so
+  SHARED_FLAG = -shared
+
+else
+  $(error no settings for COMPILER=${COMPILER} on ${UNAME}; supported: macOS with gnu, Linux with intel)
+endif
+
+# machine-specific settings, if any (may override anything above)
+-include Makefile.local
+
+INCLUDE_FLAG = -I ${JSON_INC} -I ${FFTW_DIR}/include
+LIB_FLAG     = -L ${JSON_LIB} -ljsonfortran -L ${FFTW_DIR}/lib -lfftw3_mpi -lfftw3 ${MATH_LIB}
 
 OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o settle_kern.o settle.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o md_mtk.o
 PROG=simulate
-LIB=libmd_mtk.so
 
 # where "make install" puts the two files a driver program needs:
 #   md_mtk.mod -> ${MODDIR}     ${LIB} -> ${LIBDIR}
 # Override on the command line, e.g.  make install PREFIX=/opt/md_mtk
-# A .mod file belongs to one compiler: keep a separate MODDIR (and LIBDIR) per compiler.
 PREFIX ?= ${HOME}/.local
 MODDIR ?= ${PREFIX}/include/md_mtk
 LIBDIR ?= ${PREFIX}/lib
 
-.PHONY: all clean install uninstall
+.PHONY: all clean install uninstall info
 all: ${PROG} ${LIB}
 
 ${PROG}: ${OBJECTS} main.o
 	${FC} ${OPT_FLAG} ${EXTRA_F_FLAG} ${OBJECTS} main.o ${LIB_FLAG} -o ${PROG}
 
 ${LIB}: ${OBJECTS} 
-	${FC} ${OPT_FLAG} ${LIB_FLAG} -shared -o ${LIB} ${OBJECTS}
+	${FC} ${OPT_FLAG} ${LIB_FLAG} ${SHARED_FLAG} -o ${LIB} ${OBJECTS}
+
+info:
+	@echo "system:    ${UNAME}"
+	@echo "compiler:  ${COMPILER}  (${FC}, ${CC})"
+	@echo "Fortran:   ${F90_FLAG}"
+	@echo "C:         ${C_FLAG}"
+	@echo "include:   ${INCLUDE_FLAG}"
+	@echo "link:      ${LIB_FLAG}"
+	@echo "library:   ${LIB}"
+	@echo "install:   ${MODDIR}/md_mtk.mod  ${LIBDIR}/${LIB}"
 
 install: ${LIB}
 	mkdir -p ${MODDIR} ${LIBDIR}
