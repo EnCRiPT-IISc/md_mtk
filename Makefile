@@ -34,7 +34,15 @@ OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o settle_kern.o settle.
 PROG=simulate
 LIB=libmd_mtk.so
 
-.PHONY: all clean
+# where "make install" puts the two files a driver program needs:
+#   md_mtk.mod -> ${MODDIR}     ${LIB} -> ${LIBDIR}
+# Override on the command line, e.g.  make install PREFIX=/opt/md_mtk
+# A .mod file belongs to one compiler: keep a separate MODDIR (and LIBDIR) per compiler.
+PREFIX ?= ${HOME}/.local
+MODDIR ?= ${PREFIX}/include/md_mtk
+LIBDIR ?= ${PREFIX}/lib
+
+.PHONY: all clean install uninstall
 all: ${PROG} ${LIB}
 
 ${PROG}: ${OBJECTS} main.o
@@ -42,6 +50,16 @@ ${PROG}: ${OBJECTS} main.o
 
 ${LIB}: ${OBJECTS} 
 	${FC} ${OPT_FLAG} ${LIB_FLAG} -shared -o ${LIB} ${OBJECTS}
+
+install: ${LIB}
+	mkdir -p ${MODDIR} ${LIBDIR}
+	cp md_mtk.mod ${MODDIR}/
+	cp ${LIB} ${LIBDIR}/
+	@echo "installed ${MODDIR}/md_mtk.mod and ${LIBDIR}/${LIB}"
+	@echo "driver:  ${FC} -I ${MODDIR} driver.f90 -L ${LIBDIR} -lmd_mtk -Wl,-rpath,${LIBDIR}"
+
+uninstall:
+	rm -f ${MODDIR}/md_mtk.mod ${LIBDIR}/${LIB}
 
 # standalone check of the SETTLE kernels: make test_settle && ./test_settle
 test_settle: test_settle.f90 consts.o settle_kern.o
