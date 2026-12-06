@@ -650,7 +650,8 @@ contains
   module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
     class(mtk_object), intent(inout) :: mtk
     type(MPI_Comm), intent(in) :: MPI_Communicator
-    real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
+    !** inout: the broadcast fills them on the ranks other than 0
+    real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
 
     integer :: i, atm, ierr
 

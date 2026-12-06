@@ -230,7 +230,7 @@ module mtk_class
     module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
       class(mtk_object), intent(inout) :: mtk
       type(MPI_Comm), intent(in) :: MPI_Communicator
-      real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
+      real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
     end subroutine scatter_velocities
 
     module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
