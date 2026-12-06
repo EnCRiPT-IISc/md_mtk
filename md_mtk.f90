@@ -23,7 +23,7 @@ module md_mtk
   public
   private :: MPI_Comm
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
-  private :: md_positions, md_write_config, md_natoms, md_natom_types, md_box_length, md_kT
+  private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length, md_kT
   private :: md_random_number
 
   !** the same constants as in the module consts: PR is the kind of positions and
@@ -41,6 +41,7 @@ module md_mtk
     procedure :: save_state     => md_save_state
     procedure :: restore_state  => md_restore_state
     procedure :: positions      => md_positions
+    procedure :: set_positions  => md_set_positions
     procedure :: write_config   => md_write_config
     procedure :: natoms         => md_natoms
     procedure :: natom_types    => md_natom_types
@@ -96,6 +97,19 @@ module md_mtk
       class(md_system), intent(inout) :: sys
       real(pr), dimension(:), intent(inout) :: x, y, z
     end subroutine md_positions
+
+    !** Replaces the positions of all atoms. x, y, z are indexed by atom ID and must
+    !** have natoms() elements; they are read on rank 0 only. The positions can be
+    !** anywhere: atoms are wrapped into the box and given to the rank that owns them.
+    !** Rigid molecules are made whole and put exactly on their template (abort if an
+    !** atom has to move more than 0.5 A for that). Forces and potential energy are
+    !** recomputed, so energy() and run() can follow directly.
+    !** The velocities stay with their atoms; those of rigid molecules lose their
+    !** components along the bonds. A state stored by save_state is not changed.
+    module subroutine md_set_positions(sys,x,y,z)
+      class(md_system), intent(inout) :: sys
+      real(pr), dimension(:), intent(in) :: x, y, z
+    end subroutine md_set_positions
 
     !** Writes the configuration (default file name: as chosen by the library).
     module subroutine md_write_config(sys,filename)
@@ -252,6 +266,23 @@ contains
       z(1:n)=rz(1:n)
     end if
   end subroutine md_positions
+
+  module subroutine md_set_positions(sys,x,y,z)
+    class(md_system), intent(inout) :: sys
+    real(pr), dimension(:), intent(in) :: x, y, z
+    integer :: n
+    call stop_with(sys,'set_positions')
+    n=mtk%NumberOfAtoms
+    if(.not. allocated(rx))allocate(rx(n),ry(n),rz(n))
+    if(myrank == 0)then
+      if(size(x) < n .or. size(y) < n .or. size(z) < n) &
+        call stop_with(sys,'set_positions','x, y, z must have natoms() elements')
+      rx(1:n)=x(1:n)
+      ry(1:n)=y(1:n)
+      rz(1:n)=z(1:n)
+    end if
+    call mtk%scatter_positions(world,rx,ry,rz)
+  end subroutine md_set_positions
 
   module subroutine md_write_config(sys,filename)
     class(md_system), intent(inout) :: sys

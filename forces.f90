@@ -140,11 +140,17 @@ contains
   !** the largest distance between two atoms of one bond, angle, dihedral or improper
   !** in the starting configuration, plus the neighbor skin as allowance for vibration.
   !** check_bonded_ghosts verifies at every rebuild that this was enough.
-  module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
+  !** quiet=.true. suppresses the printed line (calls after start-up).
+  module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g,quiet)
     class(mtk_object), intent(in) :: mtk
     real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+    logical, intent(in), optional :: quiet
 
     real(pr) :: spansq
+    logical :: report
+
+    report=.true.
+    if(present(quiet))report=.not. quiet
 
     spansq=0._pr
     if(allocated(Bond))call span(Bond)
@@ -152,7 +158,7 @@ contains
     if(allocated(Dihedral))call span(Dihedral)
     if(allocated(Improper))call span(Improper)
     rbond=sqrt(spansq)+mtk%neigh_skin
-    if(myrank==0)write(*,'(a,f8.3)')' Bonded ghost range (A):',rbond
+    if(myrank==0 .and. report)write(*,'(a,f8.3)')' Bonded ghost range (A):',rbond
 
   contains
 

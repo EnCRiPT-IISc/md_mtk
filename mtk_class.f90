@@ -49,6 +49,7 @@ module mtk_class
     procedure :: write_config
     procedure :: generate_velocities
     procedure :: scatter_velocities
+    procedure :: scatter_positions
     procedure :: gather_positions
     procedure :: constrain_velocities
     procedure :: get_energy
@@ -69,6 +70,7 @@ module mtk_class
     procedure, private :: set_bonded_ghost_range
     procedure, private :: check_bonded_ghosts
     procedure, private :: rigid_init
+    procedure, private :: rigid_place
     procedure, private :: rigid_report
     procedure, private :: build_rigid_local
     procedure, private :: settle_positions
@@ -234,6 +236,12 @@ module mtk_class
       real(pr), dimension(:), intent(inout) :: vx_g, vy_g, vz_g
     end subroutine scatter_velocities
 
+    module subroutine scatter_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
+      class(mtk_object), intent(inout) :: mtk
+      type(MPI_Comm), intent(in) :: MPI_Communicator
+      real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
+    end subroutine scatter_positions
+
     module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
       class(mtk_object), intent(inout) :: mtk
       type(MPI_Comm), intent(in) :: MPI_Communicator
@@ -247,6 +255,13 @@ module mtk_class
       class(mtk_object), intent(in) :: mtk
       real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
     end subroutine rigid_init
+
+    module subroutine rigid_place(mtk,rx_g,ry_g,rz_g,dev,dmax)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
+      real(dp), intent(out) :: dev
+      real(pr), intent(out) :: dmax
+    end subroutine rigid_place
 
     module subroutine rigid_report(mtk)
       class(mtk_object), intent(in) :: mtk
@@ -281,9 +296,10 @@ module mtk_class
     !----------------------------------------------------------------------------------------------------
     ! forces.f90
     !----------------------------------------------------------------------------------------------------
-    module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g)
+    module subroutine set_bonded_ghost_range(mtk,rx_g,ry_g,rz_g,quiet)
       class(mtk_object), intent(in) :: mtk
       real(pr), dimension(:), intent(in) :: rx_g, ry_g, rz_g
+      logical, intent(in), optional :: quiet
     end subroutine set_bonded_ghost_range
 
     module subroutine check_bonded_ghosts(mtk)
@@ -351,11 +367,12 @@ module mtk_class
   !** build_bonded_list and Initialize_spme4 take no object and are called directly.
   private :: mtk_init, read_input, read_config, write_config, nve_run, get_energy
   private :: generate_velocities, zero_linear_momentum, scatter_velocities, gather_positions
+  private :: scatter_positions
   private :: compute_kinetic_energy, init_snapshot, save_snapshot, restore_snapshot
   private :: setup_mpi_domain, distribute_particles, ghost_exchange, migrate_particles
   private :: ghost_update, ghost_update_bonded, build_atom_index_map
   private :: set_bonded_ghost_range, check_bonded_ghosts
-  private :: rigid_init, rigid_report, build_rigid_local
+  private :: rigid_init, rigid_place, rigid_report, build_rigid_local
   private :: settle_positions, settle_velocities, rigid_start_velocities, constrain_velocities
   private :: build_bonded_list, Initialize_spme4
   private :: compute_forces_pair, compute_forces_spme4, compute_forces_bond

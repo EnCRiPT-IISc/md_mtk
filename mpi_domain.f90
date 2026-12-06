@@ -10,7 +10,7 @@ submodule(mtk_class) mpi_domain
   !*************************************************************************
   use mpi_f08, only: MPI_Comm_size, MPI_Comm_rank, MPI_Dims_create, MPI_Cart_create, MPI_Cart_coords, &
     MPI_Cart_shift, MPI_Cart_rank, MPI_Send, MPI_Recv, MPI_Sendrecv, MPI_Bcast, MPI_Gather, MPI_Gatherv, &
-    MPI_Abort, MPI_Finalize, MPI_INTEGER, MPI_REAL, MPI_STATUS_IGNORE
+    MPI_Abort, MPI_Finalize, MPI_INTEGER, MPI_REAL, MPI_STATUS_IGNORE, MPI_Allreduce, MPI_IN_PLACE, MPI_SUM
   implicit none
 
   integer, dimension(3) :: dims, coords
@@ -671,6 +671,116 @@ contains
     end associate
 
   end subroutine scatter_velocities
+
+  !---------------------------------------------------------------------------
+  ! Replaces the positions of all atoms during a run. rx_g.. hold the new
+  ! positions on rank 0, indexed by atom ID; they need not be inside the box.
+  ! On return they hold, on every rank, the positions as stored: atoms wrapped
+  ! into the box, rigid molecules whole and on their templates.
+  !
+  ! The new positions can be anywhere, so the atoms are assigned to ranks from
+  ! scratch (as in distribute_particles) instead of migrated. Velocities stay
+  ! with their atoms. Ghosts, index maps and neighbor lists are rebuilt, and all
+  ! forces and potential energies are recomputed.
+  !---------------------------------------------------------------------------
+  module subroutine scatter_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
+    class(mtk_object), intent(inout) :: mtk
+    type(MPI_Comm), intent(in) :: MPI_Communicator
+    !** inout: wrapped on rank 0, filled by the broadcast on the other ranks
+    real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
+
+    real(pr), dimension(:), allocatable :: vx_g, vy_g, vz_g
+    real(dp) :: dev
+    real(pr) :: dmax
+    integer :: i, k, n, gid, ierr
+
+    associate(NumberOfAtoms=>mtk%NumberOfAtoms, box=>mtk%box, boxinv=>mtk%boxinv, &
+      nlocal=>mtk%nlocal, AtomId=>mtk%AtomId, AtomId_g=>mtk%AtomId_g)
+
+      if(myrank == 0)then
+        !** rigid molecules: whole, on the template, oxygen inside the box
+        call mtk%rigid_place(rx_g,ry_g,rz_g,dev,dmax)
+        if(dev > 0.5_dp .or. dmax > rigid_dmax)then
+          write(*,'(a)')' ERROR: scatter_positions: a rigid water is more than 0.5 A away from its template'
+          call mpi_abort(CART_COMM, 1, ierr)
+        end if
+        !** all other atoms: each one into the box
+        do i=1,NumberOfAtoms
+          if(rigid_of(i) /= 0)cycle
+          rx_g(i)=rx_g(i)-box*anint(rx_g(i)*boxinv)
+          ry_g(i)=ry_g(i)-box*anint(ry_g(i)*boxinv)
+          rz_g(i)=rz_g(i)-box*anint(rz_g(i)*boxinv)
+        end do
+      end if
+      call mpi_bcast(rx_g,NumberOfAtoms,MPI_REAL,0,MPI_Communicator,ierr)
+      call mpi_bcast(ry_g,NumberOfAtoms,MPI_REAL,0,MPI_Communicator,ierr)
+      call mpi_bcast(rz_g,NumberOfAtoms,MPI_REAL,0,MPI_Communicator,ierr)
+
+      !** velocities by atom ID, known to every rank, before the owners change
+      allocate(vx_g(NumberOfAtoms), vy_g(NumberOfAtoms), vz_g(NumberOfAtoms))
+      vx_g=0._pr
+      vy_g=0._pr
+      vz_g=0._pr
+      do i=1,nlocal
+        gid=AtomId(i)
+        vx_g(gid)=mtk%vx(i)
+        vy_g(gid)=mtk%vy(i)
+        vz_g(gid)=mtk%vz(i)
+      end do
+      call mpi_allreduce(MPI_IN_PLACE,vx_g,NumberOfAtoms,MPI_REAL,MPI_SUM,CART_COMM,ierr)
+      call mpi_allreduce(MPI_IN_PLACE,vy_g,NumberOfAtoms,MPI_REAL,MPI_SUM,CART_COMM,ierr)
+      call mpi_allreduce(MPI_IN_PLACE,vz_g,NumberOfAtoms,MPI_REAL,MPI_SUM,CART_COMM,ierr)
+
+      !** each rank keeps the atoms whose position it owns; an atom of a rigid
+      !** molecule goes where the molecule's first atom goes
+      n=0
+      do i=1,NumberOfAtoms
+        k=i
+        if(rigid_of(i) /= 0)k=rigid_atoms(1,rigid_of(i))
+        if(particle_owner(rx_g(k),ry_g(k),rz_g(k),box) /= myrank)cycle
+        n=n+1
+        if(n > size(mtk%vx))cycle
+        gid=AtomId_g(i)
+        mtk%rx(n)=rx_g(i)
+        mtk%ry(n)=ry_g(i)
+        mtk%rz(n)=rz_g(i)
+        mtk%vx(n)=vx_g(gid)
+        mtk%vy(n)=vy_g(gid)
+        mtk%vz(n)=vz_g(gid)
+        AtomId(n)=gid
+      end do
+      if(n > size(mtk%vx))then
+        write(*,'(a,i0,a,i0,a,i0)')' ERROR: scatter_positions: ',n,' atoms on rank ',myrank, &
+          ', more than the arrays hold: ',size(mtk%vx)
+        call mpi_abort(CART_COMM, 1, ierr)
+      end if
+      nlocal=n
+      deallocate(vx_g, vy_g, vz_g)
+    end associate
+
+    !** the bonded ghost range must cover the bonded terms of the new configuration
+    call mtk%set_bonded_ghost_range(rx_g,ry_g,rz_g,quiet=.true.)
+    call mtk%ghost_exchange
+    call mtk%build_atom_index_map
+    call mtk%build_rigid_local
+    call mtk%check_bonded_ghosts
+    !** the bond directions of the rigid molecules may have changed
+    call mtk%settle_velocities
+    call nlist%create(mtk)
+
+    !** forces and potential energies of the new configuration
+    mtk%ax=0._dp
+    mtk%ay=0._dp
+    mtk%az=0._dp
+    mtk%ePot=0._dp
+    call mtk%compute_forces_bond
+    call mtk%compute_forces_angle
+    call mtk%compute_forces_dihedral
+    call mtk%compute_forces_improper
+    call mtk%compute_forces_pair
+    if(mtk%kspace)call mtk%compute_forces_spme4
+
+  end subroutine scatter_positions
 
   module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
     class(mtk_object), intent(inout) :: mtk

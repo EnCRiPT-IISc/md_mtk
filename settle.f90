@@ -30,8 +30,8 @@ contains
     class(mtk_object), intent(in) :: mtk
     real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
 
-    integer :: m, t, g(3), k, length, status
-    real(dp) :: a(3), b(3), c(3), d(3), dev, mO, mH, shift(3)
+    integer :: m, t, g(3), length, status
+    real(dp) :: mO, mH
     real(pr) :: dmax
     character(len=8) :: value
 
@@ -49,18 +49,10 @@ contains
       allocate(stl(size(RigidWater)))
     end if
 
-    dmax=0._pr
-    place_dev=0._dp
-    do m=1,nrigid
-      g=rigid_atoms(:,m)
-      !** hydrogens on the periodic image nearest to the oxygen
-      a=real((/rx_g(g(1)),ry_g(g(1)),rz_g(g(1))/),dp)
-      d=real((/rx_g(g(2))-rx_g(g(1)),ry_g(g(2))-ry_g(g(1)),rz_g(g(2))-rz_g(g(1))/),dp)
-      b=a+d-mtk%box*anint(d*mtk%boxinv)
-      d=real((/rx_g(g(3))-rx_g(g(1)),ry_g(g(3))-ry_g(g(1)),rz_g(g(3))-rz_g(g(1))/),dp)
-      c=a+d-mtk%box*anint(d*mtk%boxinv)
-
-      if(rigid_constrain)then
+    !** one set of SETTLE parameters per template, from the masses of its molecules
+    if(rigid_constrain)then
+      do m=1,nrigid
+        g=rigid_atoms(:,m)
         t=rigid_tmpl(m)
         mO=real(Mass(mtk%AtomType(g(1))),dp)
         mH=real(Mass(mtk%AtomType(g(2))),dp)
@@ -74,18 +66,10 @@ contains
           write(*,'(a,i0,a)')' ERROR: rigid water ',m,': atom masses differ from other molecules of the same template'
           error stop
         end if
-        call settle_place(stl(t),a,b,c,dev)
-        place_dev=max(place_dev,dev)
-      end if
+      end do
+    end if
 
-      !** oxygen back into the box, hydrogens with the same shift
-      shift=mtk%box*anint(a*mtk%boxinv)
-      a=a-shift;  b=b-shift;  c=c-shift
-      rx_g(g(1))=real(a(1),pr);  ry_g(g(1))=real(a(2),pr);  rz_g(g(1))=real(a(3),pr)
-      rx_g(g(2))=real(b(1),pr);  ry_g(g(2))=real(b(2),pr);  rz_g(g(2))=real(b(3),pr)
-      rx_g(g(3))=real(c(1),pr);  ry_g(g(3))=real(c(2),pr);  rz_g(g(3))=real(c(3),pr)
-      dmax=max(dmax,real(sqrt(max(sum((b-a)**2),sum((c-a)**2))),pr))
-    end do
+    call mtk%rigid_place(rx_g,ry_g,rz_g,place_dev,dmax)
 
     !** Largest distance of an atom from the oxygen that owns it. Constrained molecules
     !** keep it exactly; without constraints the bond can stretch, so allow for that.
@@ -96,6 +80,49 @@ contains
     end if
 
   end subroutine rigid_init
+
+  !=====================================================================================
+  !** Makes every rigid molecule of a full configuration whole (same periodic image for
+  !** its three atoms, oxygen inside the box) and, with constraints on, puts it exactly
+  !** on its template, keeping centre of mass, plane and bisector. Other atoms are not
+  !** touched. dev: largest displacement of an atom by the placement on the template;
+  !** dmax: largest distance of an atom from its oxygen afterwards.
+  !** Used on the starting configuration (rigid_init) and on positions given during a
+  !** run (scatter_positions).
+  module subroutine rigid_place(mtk,rx_g,ry_g,rz_g,dev,dmax)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), dimension(:), intent(inout) :: rx_g, ry_g, rz_g
+    real(dp), intent(out) :: dev
+    real(pr), intent(out) :: dmax
+
+    integer :: m, g(3)
+    real(dp) :: a(3), b(3), c(3), d(3), dev1, shift(3)
+
+    dev=0._dp
+    dmax=0._pr
+    do m=1,nrigid
+      g=rigid_atoms(:,m)
+      !** hydrogens on the periodic image nearest to the oxygen
+      a=real((/rx_g(g(1)),ry_g(g(1)),rz_g(g(1))/),dp)
+      d=real((/rx_g(g(2))-rx_g(g(1)),ry_g(g(2))-ry_g(g(1)),rz_g(g(2))-rz_g(g(1))/),dp)
+      b=a+d-mtk%box*anint(d*mtk%boxinv)
+      d=real((/rx_g(g(3))-rx_g(g(1)),ry_g(g(3))-ry_g(g(1)),rz_g(g(3))-rz_g(g(1))/),dp)
+      c=a+d-mtk%box*anint(d*mtk%boxinv)
+
+      if(rigid_constrain)then
+        call settle_place(stl(rigid_tmpl(m)),a,b,c,dev1)
+        dev=max(dev,dev1)
+      end if
+
+      !** oxygen back into the box, hydrogens with the same shift
+      shift=mtk%box*anint(a*mtk%boxinv)
+      a=a-shift;  b=b-shift;  c=c-shift
+      rx_g(g(1))=real(a(1),pr);  ry_g(g(1))=real(a(2),pr);  rz_g(g(1))=real(a(3),pr)
+      rx_g(g(2))=real(b(1),pr);  ry_g(g(2))=real(b(2),pr);  rz_g(g(2))=real(b(3),pr)
+      rx_g(g(3))=real(c(1),pr);  ry_g(g(3))=real(c(2),pr);  rz_g(g(3))=real(c(3),pr)
+      dmax=max(dmax,real(sqrt(max(sum((b-a)**2),sum((c-a)**2))),pr))
+    end do
+  end subroutine rigid_place
 
   !=====================================================================================
   !** Prints what rigid_init found (it runs before the MPI rank is known).
