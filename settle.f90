@@ -9,7 +9,7 @@ submodule(mtk_class) settle
   !** A hydrogen can lie up to rigid_dmax outside its rank's sub-domain; the ghost      **
   !** shell and the SPME brick margin are widened by that amount.                       **
   !*************************************************************************************
-  use mpi
+  use mpi_f08
   use consts, only: MOLAR_GAS_CONSTANT
   use forcefield, only: Mass, RigidWater
   use settle_kernels

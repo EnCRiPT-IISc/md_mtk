@@ -1,5 +1,5 @@
 program main
-  use mpi
+  use mpi_f08
   use mtk_class, only: mtk_object, mtk_snapshot, &
     pr, dp, UNIT_TEMPERATURE,UNIT_ENERGY, AVOGADRO_NUMBER, RandomNumber, Temperature
   implicit none

@@ -8,7 +8,7 @@ submodule(mtk_class) mpi_domain
   !**  Accelerations are NOT shipped on migration — they are recomputed in **
   !**  the integrator right after migration.                               **
   !*************************************************************************
-  use mpi
+  use mpi_f08
   implicit none
 
   integer, dimension(3) :: dims, coords
@@ -45,7 +45,7 @@ contains
   !---------------------------------------------------------------------------
   module subroutine setup_mpi_domain(mtk,MPI_Communicator)
     class(mtk_object), intent(inout) :: mtk
-    integer, intent(in) :: MPI_Communicator
+    type(MPI_Comm), intent(in) :: MPI_Communicator
 
     integer :: ierr, d, src, dest
     logical :: periods(3)
@@ -192,8 +192,8 @@ contains
         do r = 1, nprocs-1
           call mpi_send(scnt(r), 1, MPI_INTEGER, r, 0, CART_COMM, ierr)
           if (scnt(r) > 0) then
-            call mpi_send(sbuf(1,1,r), 3*scnt(r), MPI_REAL,    r, 1, CART_COMM, ierr)
-            call mpi_send(gbuf(1,r),     scnt(r), MPI_INTEGER, r, 2, CART_COMM, ierr)
+            call mpi_send(sbuf(:,1:scnt(r),r), 3*scnt(r), MPI_REAL,    r, 1, CART_COMM, ierr)
+            call mpi_send(gbuf(1:scnt(r),r),     scnt(r), MPI_INTEGER, r, 2, CART_COMM, ierr)
           end if
         end do
         deallocate(sbuf, gbuf, scnt)
@@ -649,7 +649,7 @@ contains
 
   module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
     class(mtk_object), intent(inout) :: mtk
-    integer, intent(in) :: MPI_Communicator
+    type(MPI_Comm), intent(in) :: MPI_Communicator
     real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
 
     integer :: i, atm, ierr
@@ -671,7 +671,7 @@ contains
 
   module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
     class(mtk_object), intent(inout) :: mtk
-    integer, intent(in) :: MPI_Communicator
+    type(MPI_Comm), intent(in) :: MPI_Communicator
     real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
 
     real(pr), dimension(:), allocatable :: recv_rx, recv_ry, recv_rz

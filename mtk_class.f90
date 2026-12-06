@@ -1,5 +1,9 @@
 module mtk_class
-  use mpi
+  !** Only the handle type is imported here. Open MPI's mpi_f08 also exports
+  !** iso_c_binding names, which would reach every submodule through this module and
+  !** clash (in gfortran) with the ones the forces submodule imports itself.
+  !** Each submodule has its own 'use mpi_f08'.
+  use mpi_f08, only: MPI_Comm
   use consts, only: pr, dp, UNIT_TEMPERATURE,UNIT_ENERGY, AVOGADRO_NUMBER
   use random, only: RandomNumber
   implicit none
@@ -126,7 +130,7 @@ module mtk_class
     module subroutine mtk_init(mtk,input_file,MPI_Communicator)
       class(mtk_object), intent(inout) :: mtk
       character(len=*), intent(in) :: input_file
-      integer, intent(in) :: MPI_Communicator
+      type(MPI_Comm), intent(in) :: MPI_Communicator
     end subroutine mtk_init
 
     module subroutine read_input(mtk,input_file,forcefield_file,config_file)
@@ -195,7 +199,7 @@ module mtk_class
     !----------------------------------------------------------------------------------------------------
     module subroutine setup_mpi_domain(mtk,MPI_Communicator)
       class(mtk_object), intent(inout) :: mtk
-      integer, intent(in) :: MPI_Communicator
+      type(MPI_Comm), intent(in) :: MPI_Communicator
     end subroutine setup_mpi_domain
 
     module subroutine distribute_particles(mtk,rx_g,ry_g,rz_g)
@@ -225,13 +229,13 @@ module mtk_class
 
     module subroutine scatter_velocities(mtk,MPI_Communicator,vx_g,vy_g,vz_g)
       class(mtk_object), intent(inout) :: mtk
-      integer, intent(in) :: MPI_Communicator
+      type(MPI_Comm), intent(in) :: MPI_Communicator
       real(pr), dimension(:), intent(in) :: vx_g, vy_g, vz_g
     end subroutine scatter_velocities
 
     module subroutine gather_positions(mtk,MPI_Communicator,rx_g,ry_g,rz_g)
       class(mtk_object), intent(inout) :: mtk
-      integer, intent(in) :: MPI_Communicator
+      type(MPI_Comm), intent(in) :: MPI_Communicator
       real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
     end subroutine gather_positions
 
@@ -374,7 +378,8 @@ module mtk_class
   logical, private  :: PrintLog=.true.
 
   !** MPI variables
-  integer, private :: myrank, nprocs, CART_COMM
+  integer, private :: myrank, nprocs
+  type(MPI_Comm), private :: CART_COMM
   !** Bounds of this rank's sub-domain (set in setup_mpi_domain; also used by SPME)
   real(pr), dimension(3), private :: domlo, domhi
   !** Bonded-only ghost update: ghosts within rbond of the sub-domain are "fresh", i.e.
@@ -400,6 +405,7 @@ module mtk_class
 
 contains
   subroutine get_energy(mtk,pe,ke)
+    use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
     class(mtk_object), intent(inout) :: mtk
     real(dp), intent(out) :: pe(6),ke
 

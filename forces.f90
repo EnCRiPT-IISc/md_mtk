@@ -1,6 +1,9 @@
 submodule(mtk_class) forces
   use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int, c_double_complex, c_size_t, c_ptr, c_f_pointer, c_int32_t, c_intptr_t
-  use mpi
+  !** named imports: Open MPI's mpi_f08 also exports iso_c_binding names (c_ptr, ...),
+  !** which gfortran treats as different from the ones imported above
+  use mpi_f08, only: MPI_Request, MPI_Allgather, MPI_Allreduce, MPI_Isend, MPI_Irecv, MPI_Waitall, &
+    MPI_Abort, MPI_INTEGER, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_IN_PLACE, MPI_STATUSES_IGNORE
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, PI, TWOPI, K_COULOMB
   use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
@@ -37,7 +40,7 @@ submodule(mtk_class) forces
   !** f_idx(f_off(r)+1:f_off(r+1)) (linear indices into Q_lin / Qinv_lin), in the same order.
   integer, allocatable :: f_off(:), f_idx(:)
   real(dp), allocatable :: f_buf(:)
-  integer, allocatable :: xfer_req(:)
+  type(MPI_Request), allocatable :: xfer_req(:)
   integer, parameter :: TAG_SPREAD = 201, TAG_FIELD = 202
 
   !** Pair kernels written in C; bodies in forces_avx.c
@@ -467,7 +470,7 @@ contains
 
     alloc_local = fftw_mpi_local_size_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        int(CART_COMM,c_int32_t), local_n0, local_0_start)
+        int(CART_COMM%MPI_VAL,c_int32_t), local_n0, local_0_start)
 
     pQ    = fftw_alloc_complex(alloc_local)
     pQinv = fftw_alloc_complex(alloc_local)
@@ -557,10 +560,10 @@ contains
     !** halved the FFT time compared with FFTW_ESTIMATE (no difference on Apple Silicon).
     Plan_f = fftw_mpi_plan_dft_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Q_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_FORWARD, FFTW_MEASURE)
+        Q_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), FFTW_FORWARD, FFTW_MEASURE)
     Plan_b = fftw_mpi_plan_dft_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Qinv_slab, Qinv_slab, int(CART_COMM,c_int32_t), FFTW_BACKWARD, FFTW_MEASURE)
+        Qinv_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), FFTW_BACKWARD, FFTW_MEASURE)
 
   end subroutine Initialize_spme4
 

@@ -1,6 +1,6 @@
 submodule(mtk_class) initial
   use, intrinsic :: iso_fortran_env, only: output_unit
-  use mpi
+  use mpi_f08
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, UNIT_ENERGY, AVOGADRO_NUMBER
   use random, only: SetRandomNumberSeed
@@ -12,7 +12,7 @@ contains
   module subroutine mtk_init(mtk,input_file,MPI_Communicator)
     class(mtk_object), intent(inout) :: mtk
     character(len=*), intent(in) :: input_file
-    integer, intent(in) :: MPI_Communicator
+    type(MPI_Comm), intent(in) :: MPI_Communicator
 
     real(pr), dimension(:), allocatable :: rx_g, ry_g, rz_g
     real(pr), dimension(:), allocatable :: vx_g, vy_g, vz_g
