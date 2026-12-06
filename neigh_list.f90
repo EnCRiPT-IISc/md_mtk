@@ -1,5 +1,5 @@
 submodule(mtk_class) neigh_list
-  use mpi_f08
+  use mpi_f08, only: MPI_Allreduce, MPI_LOGICAL, MPI_LOR
   use consts, only: PI
   use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_SW2, PAIR_MW
   implicit none

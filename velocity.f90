@@ -1,5 +1,4 @@
 submodule(mtk_class) velocity
-  use mpi_f08
   use consts, only: MOLAR_GAS_CONSTANT
   use random, only: GaussianRandomNumber
   use forcefield, only: Mass

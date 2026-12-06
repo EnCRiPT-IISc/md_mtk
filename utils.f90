@@ -1,6 +1,6 @@
 module utils
   use, intrinsic :: iso_fortran_env, only: error_unit
-  use, intrinsic :: ieee_exceptions
+  use, intrinsic :: ieee_exceptions, only: ieee_get_flag, ieee_set_flag, ieee_divide_by_zero
   use consts, only: PR, strlen
   use json_module, only: json_core, json_value
   implicit none

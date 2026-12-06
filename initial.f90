@@ -1,6 +1,6 @@
 submodule(mtk_class) initial
   use, intrinsic :: iso_fortran_env, only: output_unit
-  use mpi_f08
+  use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, UNIT_ENERGY, AVOGADRO_NUMBER
   use random, only: SetRandomNumberSeed

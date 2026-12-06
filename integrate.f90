@@ -1,6 +1,6 @@
 submodule(mtk_class) integrate
   use, intrinsic :: iso_fortran_env, only: output_unit
-  use mpi_f08
+  use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
   use consts, only: AVOGADRO_NUMBER, UNIT_ENERGY
   implicit none
 

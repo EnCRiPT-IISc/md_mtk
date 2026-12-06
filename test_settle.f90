@@ -5,7 +5,7 @@ program test_settle
   !**  3. velocity Verlet + SETTLE in an external field: energy conserved, and the
   !**     trajectory retraces itself after the velocities are reversed
   use consts, only: dp
-  use settle_kernels
+  use settle_kernels, only: settle_param, settle_make, settle_pos, settle_vel, settle_place
   implicit none
 
   type(settle_param) :: p

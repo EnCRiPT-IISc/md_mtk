@@ -8,7 +8,9 @@ submodule(mtk_class) mpi_domain
   !**  Accelerations are NOT shipped on migration — they are recomputed in **
   !**  the integrator right after migration.                               **
   !*************************************************************************
-  use mpi_f08
+  use mpi_f08, only: MPI_Comm_size, MPI_Comm_rank, MPI_Dims_create, MPI_Cart_create, MPI_Cart_coords, &
+    MPI_Cart_shift, MPI_Cart_rank, MPI_Send, MPI_Recv, MPI_Sendrecv, MPI_Bcast, MPI_Gather, MPI_Gatherv, &
+    MPI_Abort, MPI_Finalize, MPI_INTEGER, MPI_REAL, MPI_STATUS_IGNORE
   implicit none
 
   integer, dimension(3) :: dims, coords
