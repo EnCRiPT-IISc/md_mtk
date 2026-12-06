@@ -1,68 +1,61 @@
 program main
-  use mpi_f08
-  use mtk_class, only: mtk_object, mtk_snapshot, &
-    pr, dp, UNIT_TEMPERATURE,UNIT_ENERGY, AVOGADRO_NUMBER, RandomNumber, Temperature
+  !** Driver: hybrid Monte Carlo. Uses the library only through the module md_mtk.
+  use mpi_f08, only: MPI_Init, MPI_Finalize, MPI_Comm_rank, MPI_Bcast, MPI_COMM_WORLD, MPI_LOGICAL
+  use md_mtk, only: md_system, pr, dp
   implicit none
 
-  type(mtk_object) :: mtk
-  type(mtk_snapshot) :: snapshot
+  type(md_system) :: sys
 
-  real(dp) :: pe_old(6),pe_new(6),ke_old,ke_new,e_old,e_new
-  real(pr) :: xrnd, arg
-  integer :: i,icount, myrank,ierr,nmoves,nsteps
+  real(dp) :: pe_old,pe_new,ke_old,ke_new,e_old,e_new,arg
+  real(pr) :: xrnd
+  integer :: i,icount,myrank,ierr,nmoves,nsteps
   logical :: accept
-  real(pr), dimension(:), allocatable :: vx,vy,vz
   real(pr), dimension(:), allocatable :: rx,ry,rz
 
   call mpi_init(ierr)
   call mpi_comm_rank(MPI_COMM_WORLD, myrank, ierr)
 
-  call mtk%init('input.json',MPI_COMM_WORLD)
-!!$  call mtk%nve_run
-!!$  call mtk%write_config
+  call sys%init('input.json',MPI_COMM_WORLD)
+!!$  !** plain molecular dynamics
+!!$  call sys%run()
+!!$  call sys%write_config()
 !!$  call mpi_finalize(ierr)
 !!$  stop
 
-  allocate(vx(mtk%NumberOfAtoms), vy(mtk%NumberOfAtoms), vz(mtk%NumberOfAtoms)) 
+  allocate(rx(sys%natoms()), ry(sys%natoms()), rz(sys%natoms()))
   nmoves=200
   nsteps=10
-  call mpi_bcast(nmoves,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
-  call mpi_bcast(nsteps,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierr)
   icount=0
-  call mtk%init_snapshot(snapshot)
-  call mtk%save_snapshot(snapshot)
+  call sys%save_state()
   do i=1,nmoves
-    call mtk%get_energy(pe_old,ke_old)
-    e_old=sum(pe_old)+ke_old
-    call mtk%nve_run(nsteps)
-    call mtk%get_energy(pe_new,ke_new)
-    e_new=sum(pe_new)+ke_new
+    call sys%energy(pe_old,ke_old)
+    e_old=pe_old+ke_old
+    call sys%run(nsteps)
+    call sys%energy(pe_new,ke_new)
+    e_new=pe_new+ke_new
     if(myrank == 0)then
-      arg=(e_new-e_old)*UNIT_TEMPERATURE/Temperature
-      xrnd=RandomNumber()
+      arg=(e_new-e_old)/sys%kT()
+      xrnd=sys%random_number()
       if(xrnd < exp(-arg))then
         icount=icount+1
         accept=.true.
       else
         accept=.false.
       end if
-      if(mod(i,10)==0)write(0,'(i4,2f20.4,2f10.4,l4)')i,pe_old(5)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp,e_old*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp,arg,xrnd,accept
+      if(mod(i,10)==0)write(0,'(i4,2f20.4,2f10.4,l4)')i,pe_old,e_old,arg,xrnd,accept
     end if
 
     call mpi_bcast(accept,1,MPI_LOGICAL,0,MPI_COMM_WORLD,ierr)
     if(accept)then
-      call mtk%save_snapshot(snapshot)
+      call sys%save_state()
     else
-      call mtk%restore_snapshot(snapshot)
+      call sys%restore_state()
     end if
-    !** new velocities; for rigid molecules the components along their bonds are
-    !** removed, which needs the current positions
-    call mtk%gather_positions(MPI_COMM_WORLD,rx,ry,rz)
-    if(myrank==0)then
-      call mtk%generate_velocities(vx,vy,vz)
-      call mtk%constrain_velocities(rx,ry,rz,vx,vy,vz)
-    end if
-    call mtk%scatter_velocities(MPI_COMM_WORLD,vx,vy,vz)
+
+    !** positions of the current state, on rank 0: property calculations go here
+    call sys%positions(rx,ry,rz)
+
+    call sys%new_velocities()
   end do
 
   if(myrank==0)write(0,*)'icount : ',icount

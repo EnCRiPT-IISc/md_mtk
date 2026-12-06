@@ -1,0 +1,298 @@
+module md_mtk
+  !*************************************************************************************
+  !** Public interface of the MD-MTK library. A driver program needs only this module  **
+  !** (md_mtk.mod) and the library:                                                    **
+  !**                                                                                   **
+  !**     use md_mtk                                                                    **
+  !**     type(md_system) :: sys                                                        **
+  !**     call sys%init('input.json', MPI_COMM_WORLD)                                   **
+  !**                                                                                   **
+  !** The declarations below use no other module of the library; the implementation    **
+  !** is in the submodule at the end of this file. Besides the type md_system, the     **
+  !** module makes public all the constants of consts.inc (kinds PR, DP; mathematical  **
+  !** and physical constants; unit conversion factors).                                **
+  !**                                                                                   **
+  !** Units: energies in kcal/mol, lengths in Angstrom, temperature in K.               **
+  !** Every routine is to be called on all ranks, except where marked "rank 0".         **
+  !** Only one md_system can exist in a process: the library keeps its state           **
+  !** (decomposition, neighbor lists, force field) in module variables.                 **
+  !*************************************************************************************
+  use, intrinsic :: iso_fortran_env, only: SP=>real32, DP=>real64, int64, int32, int16, int8
+  use mpi_f08, only: MPI_Comm
+  implicit none
+  public
+  private :: MPI_Comm
+  private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
+  private :: md_positions, md_write_config, md_natoms, md_natom_types, md_box_length, md_kT
+  private :: md_random_number
+
+  !** the same constants as in the module consts: PR is the kind of positions and
+  !** velocities, DP the kind of energies
+  include 'consts.inc'
+
+  type :: md_system
+    private
+    logical :: ready=.false.
+  contains
+    procedure :: init           => md_init
+    procedure :: run            => md_run
+    procedure :: energy         => md_energy
+    procedure :: new_velocities => md_new_velocities
+    procedure :: save_state     => md_save_state
+    procedure :: restore_state  => md_restore_state
+    procedure :: positions      => md_positions
+    procedure :: write_config   => md_write_config
+    procedure :: natoms         => md_natoms
+    procedure :: natom_types    => md_natom_types
+    procedure :: box_length     => md_box_length
+    procedure :: kT             => md_kT
+    procedure :: random_number  => md_random_number
+  end type md_system
+
+  interface
+    !** Reads the input files named in input_file, sets up the domain decomposition,
+    !** the forces and the starting velocities.
+    module subroutine md_init(sys,input_file,comm)
+      class(md_system), intent(inout) :: sys
+      character(len=*), intent(in) :: input_file
+      type(MPI_Comm), intent(in) :: comm
+    end subroutine md_init
+
+    !** Advances nsteps NVE steps (default: the number of steps in the input file).
+    module subroutine md_run(sys,nsteps)
+      class(md_system), intent(inout) :: sys
+      integer, intent(in), optional :: nsteps
+    end subroutine md_run
+
+    !** Total potential and kinetic energy; the same values on every rank.
+    module subroutine md_energy(sys,pe,ke)
+      class(md_system), intent(inout) :: sys
+      real(dp), intent(out) :: pe, ke
+    end subroutine md_energy
+
+    !** Draws new velocities from the Maxwell-Boltzmann distribution at the input
+    !** temperature (not rescaled, net momentum not removed), removes the components
+    !** along the bonds of rigid molecules, and gives each rank its atoms' velocities.
+    module subroutine md_new_velocities(sys)
+      class(md_system), intent(inout) :: sys
+    end subroutine md_new_velocities
+
+    !** Stores the current configuration (positions, forces, potential energy; not the
+    !** velocities) inside the library. A later save replaces it.
+    module subroutine md_save_state(sys)
+      class(md_system), intent(inout) :: sys
+    end subroutine md_save_state
+
+    !** Returns to the configuration stored by the last save_state.
+    module subroutine md_restore_state(sys)
+      class(md_system), intent(inout) :: sys
+    end subroutine md_restore_state
+
+    !** Positions of all atoms, indexed by atom ID. x, y, z must have natoms() elements.
+    !** They are filled on rank 0 only and left untouched on the other ranks.
+    !** Coordinates are not wrapped into the box, and the atoms of a flexible molecule
+    !** can be separated by a box length: use the minimum image.
+    module subroutine md_positions(sys,x,y,z)
+      class(md_system), intent(inout) :: sys
+      real(pr), dimension(:), intent(inout) :: x, y, z
+    end subroutine md_positions
+
+    !** Writes the configuration (default file name: as chosen by the library).
+    module subroutine md_write_config(sys,filename)
+      class(md_system), intent(inout) :: sys
+      character(len=*), intent(in), optional :: filename
+    end subroutine md_write_config
+
+    module function md_natoms(sys) result(n)
+      class(md_system), intent(in) :: sys
+      integer :: n
+    end function md_natoms
+
+    !** Number of atom types in the force field (NumberOfAtomTypes)
+    module function md_natom_types(sys) result(n)
+      class(md_system), intent(in) :: sys
+      integer :: n
+    end function md_natom_types
+
+    !** Edge of the cubic box
+    module function md_box_length(sys) result(box)
+      class(md_system), intent(in) :: sys
+      real(pr) :: box
+    end function md_box_length
+
+    !** Boltzmann constant times the input temperature, in kcal/mol
+    module function md_kT(sys) result(kT)
+      class(md_system), intent(in) :: sys
+      real(dp) :: kT
+    end function md_kT
+
+    !** Uniform random number in [0,1) from the library's generator (each rank has its
+    !** own stream; for a decision shared by all ranks, call on rank 0 and broadcast).
+    module function md_random_number(sys) result(r)
+      class(md_system), intent(in) :: sys
+      real(pr) :: r
+    end function md_random_number
+  end interface
+
+end module md_mtk
+
+!=======================================================================================
+submodule(md_mtk) md_mtk_impl
+  !** MPI_Comm comes from the parent module; importing it again here makes gfortran
+  !** report a clash
+  use mpi_f08, only: MPI_Comm_rank, MPI_Abort
+  !** the constants come from the parent module (consts.inc)
+  use forcefield, only: NumberOfAtomTypes
+  use random, only: RandomNumber
+  use mtk_class, only: mtk_object, mtk_snapshot, Temperature
+  implicit none
+
+  !** the one system of this process
+  type(mtk_object), save   :: mtk
+  type(mtk_snapshot), save :: snap
+  logical, save :: in_use=.false., have_snap=.false.
+  type(MPI_Comm), save :: world
+  integer, save :: myrank=0
+  !** global work arrays (natoms)
+  real(pr), dimension(:), allocatable, save :: rx, ry, rz, vx, vy, vz
+
+  !** internal energy unit -> kcal/mol
+  real(dp), parameter :: TO_KCAL=UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
+
+contains
+
+  subroutine stop_with(sys,routine,message)
+    class(md_system), intent(in) :: sys
+    character(len=*), intent(in) :: routine
+    character(len=*), intent(in), optional :: message
+    integer :: ierr
+    if(present(message))then
+      write(0,'(4a)')' md_mtk error in ',routine,': ',message
+    else if(.not. sys%ready)then
+      write(0,'(3a)')' md_mtk error in ',routine,': init has not been called for this md_system'
+    else
+      return
+    end if
+    call MPI_Abort(world,1,ierr)
+  end subroutine stop_with
+
+  module subroutine md_init(sys,input_file,comm)
+    class(md_system), intent(inout) :: sys
+    character(len=*), intent(in) :: input_file
+    type(MPI_Comm), intent(in) :: comm
+    integer :: ierr
+
+    world=comm
+    if(in_use)call stop_with(sys,'init','only one md_system can exist in a process')
+    in_use=.true.
+    call MPI_Comm_rank(comm,myrank,ierr)
+    call mtk%init(input_file,comm)
+    allocate(vx(mtk%NumberOfAtoms),vy(mtk%NumberOfAtoms),vz(mtk%NumberOfAtoms))
+    sys%ready=.true.
+  end subroutine md_init
+
+  module subroutine md_run(sys,nsteps)
+    class(md_system), intent(inout) :: sys
+    integer, intent(in), optional :: nsteps
+    call stop_with(sys,'run')
+    call mtk%nve_run(nsteps)
+  end subroutine md_run
+
+  module subroutine md_energy(sys,pe,ke)
+    class(md_system), intent(inout) :: sys
+    real(dp), intent(out) :: pe, ke
+    real(dp) :: pe_all(6), ke_int
+    call stop_with(sys,'energy')
+    call mtk%get_energy(pe_all,ke_int)
+    pe=sum(pe_all)*TO_KCAL
+    ke=ke_int*TO_KCAL
+  end subroutine md_energy
+
+  module subroutine md_new_velocities(sys)
+    class(md_system), intent(inout) :: sys
+    call stop_with(sys,'new_velocities')
+    !** the constraint projection needs the current positions
+    call mtk%gather_positions(world,rx,ry,rz)
+    if(myrank == 0)then
+      call mtk%generate_velocities(vx,vy,vz)
+      call mtk%constrain_velocities(rx,ry,rz,vx,vy,vz)
+    end if
+    call mtk%scatter_velocities(world,vx,vy,vz)
+  end subroutine md_new_velocities
+
+  module subroutine md_save_state(sys)
+    class(md_system), intent(inout) :: sys
+    call stop_with(sys,'save_state')
+    if(.not. have_snap)then
+      call mtk%init_snapshot(snap)
+      have_snap=.true.
+    end if
+    call mtk%save_snapshot(snap)
+  end subroutine md_save_state
+
+  module subroutine md_restore_state(sys)
+    class(md_system), intent(inout) :: sys
+    call stop_with(sys,'restore_state')
+    if(.not. have_snap)call stop_with(sys,'restore_state','no state has been saved')
+    call mtk%restore_snapshot(snap)
+  end subroutine md_restore_state
+
+  module subroutine md_positions(sys,x,y,z)
+    class(md_system), intent(inout) :: sys
+    real(pr), dimension(:), intent(inout) :: x, y, z
+    integer :: n
+    call stop_with(sys,'positions')
+    n=mtk%NumberOfAtoms
+    if(size(x) < n .or. size(y) < n .or. size(z) < n) &
+      call stop_with(sys,'positions','x, y, z must have natoms() elements')
+    call mtk%gather_positions(world,rx,ry,rz)
+    if(myrank == 0)then
+      x(1:n)=rx(1:n)
+      y(1:n)=ry(1:n)
+      z(1:n)=rz(1:n)
+    end if
+  end subroutine md_positions
+
+  module subroutine md_write_config(sys,filename)
+    class(md_system), intent(inout) :: sys
+    character(len=*), intent(in), optional :: filename
+    call stop_with(sys,'write_config')
+    call mtk%write_config(filename)
+  end subroutine md_write_config
+
+  module function md_natoms(sys) result(n)
+    class(md_system), intent(in) :: sys
+    integer :: n
+    call stop_with(sys,'natoms')
+    n=mtk%NumberOfAtoms
+  end function md_natoms
+
+  module function md_natom_types(sys) result(n)
+    class(md_system), intent(in) :: sys
+    integer :: n
+    call stop_with(sys,'natom_types')
+    n=NumberOfAtomTypes
+  end function md_natom_types
+
+  module function md_box_length(sys) result(box)
+    class(md_system), intent(in) :: sys
+    real(pr) :: box
+    call stop_with(sys,'box_length')
+    box=mtk%box
+  end function md_box_length
+
+  module function md_kT(sys) result(kT)
+    class(md_system), intent(in) :: sys
+    real(dp) :: kT
+    call stop_with(sys,'kT')
+    kT=real(Temperature,dp)/UNIT_TEMPERATURE*TO_KCAL
+  end function md_kT
+
+  module function md_random_number(sys) result(r)
+    class(md_system), intent(in) :: sys
+    real(pr) :: r
+    call stop_with(sys,'random_number')
+    r=RandomNumber()
+  end function md_random_number
+
+end submodule md_mtk_impl

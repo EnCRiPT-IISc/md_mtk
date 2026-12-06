@@ -71,7 +71,8 @@ Both defined in `consts.f90`.
 
 | File | Role |
 |------|------|
-| `main.f90` | Entry point — calls `mtk%init`, then either `mtk%nve_run` (plain MD, commented out at present) or the hybrid Monte Carlo loop |
+| `main.f90` | Driver — uses only the module `md_mtk`; runs the hybrid Monte Carlo loop (plain MD is commented out at present) |
+| `md_mtk.f90` | Module `md_mtk`: the library's public interface (`md_system`), with its implementation in a submodule in the same file |
 | `mtk_class.f90` | Top-level module: defines `mtk_object`, `neighbor_list`, `mtk_snapshot`; all procedure interfaces live here |
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
 | `integrate.f90` | Submodule: RESPA velocity-Verlet NVE integrator (`nve_run`) |
@@ -85,7 +86,7 @@ Both defined in `consts.f90`.
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
 | `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` (for hybrid Monte Carlo) |
 | `forcefield.f90` | FF parameter tables loaded from `forcefield.json` |
-| `consts.f90` | Physical constants and unit conversion factors |
+| `consts.f90`, `consts.inc` | Physical constants and unit conversion factors (the definitions are in the include file) |
 | `random.f90` | RNG utilities |
 | `utils.f90` | General utilities |
 | `fftw3_mod.f90` | Thin FFTW3 Fortran wrapper |
@@ -120,8 +121,15 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - Test hook: `MDMTK_RIGID_NO_CONSTRAINT=1` keeps whole-molecule ownership but applies no constraint. With the molecules' bonds and angles also in the input, it must reproduce the flexible run.
 - Not implemented: massless sites (TIP4P/TIP5P), constraints on other molecules, the constraint virial.
 
+### Library interface (`md_mtk.f90`)
+- A driver needs only `md_mtk.mod` and the library. The module's declaration part uses no other module of the code (only `iso_fortran_env` and `MPI_Comm` from `mpi_f08`); the submodule `md_mtk_impl` is where `mtk_class`, `forcefield` and `random` are used.
+- The constants live in `consts.inc`, which both `consts.f90` and `md_mtk.f90` include. `md_mtk` is public by default, so a driver gets all of them (`pr`, `dp`, `PI`, `UNIT_*`, ...) from `md_mtk.mod`. Add new constants to `consts.inc`, not to `consts.f90`. Keep it that way: a `use` of a project module in the declaration part would make compilers that do not copy module contents (ifx) ask for that module's `.mod` file too.
+- `md_system` methods: `init`, `run`, `energy`, `new_velocities`, `save_state`, `restore_state`, `positions`, `write_config`, `natoms`, `natom_types`, `box_length`, `kT`, `random_number`. Energies are in kcal/mol.
+- One system per process: the `mtk_object`, its snapshot and the global work arrays are saved variables of the submodule, because `mtk_class` itself keeps state in module variables. A second `init` aborts.
+- Name clash to know (gfortran with Open MPI): a submodule must not import again from `mpi_f08` a name its parent module already imported, and Open MPI's `mpi_f08` also exports `iso_c_binding` names. Hence the `only:` lists in `mtk_class.f90`, `forces.f90` and `md_mtk.f90`.
+
 ### Hybrid Monte Carlo and snapshots (`main.f90`, `snapshot_class.f90`)
-- Loop in `main.f90`: `get_energy`, `nve_run(nsteps)`, `get_energy`, Metropolis test on the change in total energy (rank 0, result broadcast), then `save_snapshot` (accepted) or `restore_snapshot` (rejected), then new velocities. The velocities are neither rescaled nor stripped of their net momentum: the test needs Maxwell-Boltzmann momenta.
+- Loop in `main.f90` (through the `md_mtk` wrappers): `get_energy`, `nve_run(nsteps)`, `get_energy`, Metropolis test on the change in total energy (rank 0, result broadcast), then `save_snapshot` (accepted) or `restore_snapshot` (rejected), then new velocities. The velocities are neither rescaled nor stripped of their net momentum: the test needs Maxwell-Boltzmann momenta.
 - `mtk_snapshot` holds, for each rank's local atoms: IDs, positions, the six acceleration columns (`real64`, as in `mtk_object`), `ePot`, and the neighbor-list displacement counters `nlist%dx/dy/dz`. Velocities are not saved.
 - `restore_snapshot` does not migrate (the saved accelerations must stay aligned with the atoms) and does not recompute forces. It rebuilds ghosts, index maps, the rigid list and the neighbor lists, then puts the saved displacement counters back, because `nlist%create` zeroes them while the atoms have already moved since they were last inside their owner's sub-domain.
 

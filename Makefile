@@ -30,7 +30,7 @@
  LIB = libmd_mtk.dylib
 # (also replace -shared with -dynamiclib in the ${LIB} rule below)
 
-OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o settle_kern.o settle.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o
+OBJECTS=fftw3_mod.o consts.o random.o utils.o forcefield.o settle_kern.o settle.o mpi_domain.o neigh_list.o velocity.o forces.o forces_avx.o mtk_class.o initial.o integrate.o snapshot_class.o md_mtk.o
 PROG=simulate
 LIB=libmd_mtk.so
 
@@ -53,7 +53,8 @@ forces_avx.o: forces_avx.c
 %.o: %.f90
 	$(FC) $(F90_FLAG) ${INCLUDE_FLAG} -c -fPIC $<
 
-main.o: consts.o mtk_class.o random.o
+main.o: md_mtk.o
+md_mtk.o: mtk_class.o random.o forcefield.o consts.inc
 initial.o: mtk_class.o consts.o random.o utils.o forcefield.o
 integrate.o: mtk_class.o consts.o
 velocity.o: mtk_class.o consts.o random.o forcefield.o
@@ -67,7 +68,7 @@ mtk_class.o: consts.o
 forcefield.o: consts.o utils.o
 utils.o: consts.o
 random.o: consts.o
-consts.o:
+consts.o: consts.inc
 fftw3_mod.o:
  
 clean:

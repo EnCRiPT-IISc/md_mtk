@@ -29,7 +29,8 @@ module mtk_class
     character(len=:), allocatable :: config_file
 
     !** box dimensions
-    real(pr) :: box, boxinv, boxh
+    real(pr), public :: box
+    real(pr) :: boxinv, boxh
     real(pr) :: vol, density
     !** cutoff radius
     real(pr) :: rcut, rcutsq
