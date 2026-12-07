@@ -39,6 +39,8 @@
   real(DP), parameter :: UNIT_TEMPERATURE=UNIT_ENERGY/BOLTZMANN_CONSTANT
 
   !** Conversion Factors
+  !** energy: internal unit -> kcal/mol (divide to convert kcal/mol to the internal unit)
+  real(DP), parameter :: TO_KCAL=UNIT_ENERGY*AVOGADRO_NUMBER/4184._DP
   real(DP), parameter :: K_COULOMB=(UNIT_CHARGE**2)/(4._DP*PI*VACUUM_PERMITTIVITY*UNIT_LENGTH)/UNIT_ENERGY
  
   !** String constants

@@ -5,7 +5,7 @@ submodule(mtk_class) forces
   use mpi_f08, only: MPI_Request, MPI_Allgather, MPI_Allreduce, MPI_Isend, MPI_Irecv, MPI_Waitall, &
     MPI_Abort, MPI_INTEGER, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_IN_PLACE, MPI_STATUSES_IGNORE
   use json_module, only: json_file, json_core, json_value
-  use consts, only: lstrlen, PI, TWOPI, K_COULOMB
+  use consts, only: lstrlen, PI, TWOPI, K_COULOMB, TO_KCAL
   use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
   use utils, only: CROSS_PRODUCT
   use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d, fftw_mpi_plan_dft_3d, &
@@ -990,7 +990,7 @@ contains
     integer :: atm1, atm2, atm3
     integer :: k,l
     real(pr), parameter :: A=7.049556277_pr,B=0.6022245584_pr,C=4._pr*A*B
-    real(pr), parameter :: epsilon=(6.189_pr*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY,sigma=2.3925_pr
+    real(pr), parameter :: epsilon=6.189_pr/TO_KCAL,sigma=2.3925_pr
     real(pr), parameter :: lambda=23.15_pr,gamma=1.2_pr,costheta0=-1._pr/3._pr
     real(pr), parameter :: rcut=1.8_pr*sigma,sigmasq=sigma**2
 

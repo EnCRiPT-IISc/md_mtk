@@ -1,6 +1,6 @@
 module forcefield
   use json_module, only: json_file, json_core, json_value
-  use consts, only: pr, dp, AVOGADRO_NUMBER, UNIT_ENERGY, K_COULOMB, PI, lstrlen, strlen
+  use consts, only: pr, dp, TO_KCAL, K_COULOMB, PI, lstrlen, strlen
   use utils, only: InputFileError
   implicit none
   public
@@ -231,18 +231,18 @@ contains
       call jCore%get(p,"epsilon",epsilon,is_found)
       PairPotential%sigmasq(pair(1),pair(2))=sigma**2
       PairPotential%sigmasq(pair(2),pair(1))=sigma**2
-      PairPotential%epsilon(pair(1),pair(2))=(epsilon*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
-      PairPotential%epsilon(pair(2),pair(1))=(epsilon*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%epsilon(pair(1),pair(2))=epsilon/TO_KCAL
+      PairPotential%epsilon(pair(2),pair(1))=epsilon/TO_KCAL
     case ('buck','buck/mdf')
       call jCore%get(p,"A",A,is_found)
       call jCore%get(p,"rho",rho,is_found)
       call jCore%get(p,"C",C,is_found)
-      PairPotential%A(pair(1),pair(2))=(A*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
-      PairPotential%A(pair(2),pair(1))=(A*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%A(pair(1),pair(2))=A/TO_KCAL
+      PairPotential%A(pair(2),pair(1))=A/TO_KCAL
       PairPotential%rho(pair(1),pair(2))=rho
       PairPotential%rho(pair(2),pair(1))=rho
-      PairPotential%C(pair(1),pair(2))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
-      PairPotential%C(pair(2),pair(1))=(C*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      PairPotential%C(pair(1),pair(2))=C/TO_KCAL
+      PairPotential%C(pair(2),pair(1))=C/TO_KCAL
     case ('coul')
       ! pure Coulomb — q1q2 already computed below; no extra parameters
     case ('mw')
@@ -285,7 +285,7 @@ contains
     case ('harmonic')
       call jCore%get(p,'r0',BondPotential%arg(1),is_found)
       call jCore%get(p,'k',BondPotential%arg(2),is_found)
-      BondPotential%arg(2)=(BondPotential%arg(2)*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      BondPotential%arg(2)=BondPotential%arg(2)/TO_KCAL
     case Default
       write(0,'(2a,i5,4x,2a)')__FILE__,':',__LINE__, &
         'Unknown Bond Potential ',trim(BondPotential%style)
@@ -309,12 +309,12 @@ contains
       call jCore%get(p,'theta0',AnglePotential%arg(1),is_found)
       call jCore%get(p,'k',AnglePotential%arg(2),is_found)
       AnglePotential%arg(1)=AnglePotential%arg(1)*PI/180._pr
-      AnglePotential%arg(2)=(AnglePotential%arg(2)*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      AnglePotential%arg(2)=AnglePotential%arg(2)/TO_KCAL
     case ('cosine/squared')
       call jCore%get(p,'theta0',AnglePotential%arg(1),is_found)
       call jCore%get(p,'k',AnglePotential%arg(2),is_found)
       AnglePotential%arg(1)=cos(AnglePotential%arg(1)*PI/180._pr)
-      AnglePotential%arg(2)=(AnglePotential%arg(2)*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      AnglePotential%arg(2)=AnglePotential%arg(2)/TO_KCAL
     case Default
       write(0,'(2a,i5,4x,2a)')__FILE__,':',__LINE__, &
         'Unknown Angle Potential ',trim(AnglePotential%style)
@@ -336,7 +336,7 @@ contains
       call jCore%get(p,'K2',DihedralPotential%arg(2),is_found)
       call jCore%get(p,'K3',DihedralPotential%arg(3),is_found)
       call jCore%get(p,'K3',DihedralPotential%arg(4),is_found)
-      DihedralPotential%arg(1:4)=(DihedralPotential%arg(1:4)*4184._pr/AVOGADRO_NUMBER)/UNIT_ENERGY
+      DihedralPotential%arg(1:4)=DihedralPotential%arg(1:4)/TO_KCAL
     case Default
       write(0,'(2a,i5,4x,2a)')__FILE__,':',__LINE__, &
         'Unknown Dihedral Potential ',trim(DihedralPotential%style)
@@ -356,12 +356,12 @@ contains
     case ('cvff_2')
       call jCore%get(p,'K',ImproperPotential%arg(1),is_found)
       call jCore%get(p,'d',ImproperPotential%iarg(1),is_found)
-      ImproperPotential%arg(1)=(ImproperPotential%arg(1)*4184._PR/AVOGADRO_NUMBER)/UNIT_ENERGY
+      ImproperPotential%arg(1)=ImproperPotential%arg(1)/TO_KCAL
     case ('distance')
       call jCore%get(p,'K2',ImproperPotential%arg(1),is_found)
       call jCore%get(p,'K4',ImproperPotential%arg(2),is_found)
-      ImproperPotential%arg(1)=(ImproperPotential%arg(1)*4184._PR/AVOGADRO_NUMBER)/UNIT_ENERGY
-      ImproperPotential%arg(2)=(ImproperPotential%arg(2)*4184._PR/AVOGADRO_NUMBER)/UNIT_ENERGY
+      ImproperPotential%arg(1)=ImproperPotential%arg(1)/TO_KCAL
+      ImproperPotential%arg(2)=ImproperPotential%arg(2)/TO_KCAL
     case Default
       write(0,'(2a,i5,4x,2a)')__FILE__,':',__LINE__, &
         'Unknown Improper Potential ',trim(ImproperPotential%style)

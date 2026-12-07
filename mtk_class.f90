@@ -4,7 +4,7 @@ module mtk_class
   !** clash (in gfortran) with the ones the forces submodule imports itself.
   !** Each submodule has its own 'use mpi_f08'.
   use mpi_f08, only: MPI_Comm
-  use consts, only: pr, dp, UNIT_TEMPERATURE,UNIT_ENERGY, AVOGADRO_NUMBER
+  use consts, only: pr, dp
   use random, only: RandomNumber
   implicit none
   public
@@ -385,7 +385,8 @@ module mtk_class
   !** Neighbor List
   type(neighbor_list), private :: nlist
 
-  !** Temperature for initialization 
+  !** Temperature (K) at which velocities are drawn: from the input file, replaced by
+  !** md_new_velocities when it is given a temperature
   real(pr) :: Temperature
 
   !** Respa

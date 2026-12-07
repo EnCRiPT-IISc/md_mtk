@@ -1,10 +1,15 @@
 program main
   !** Driver: hybrid Monte Carlo. Uses the library only through the module md_mtk.
   use mpi_f08, only: MPI_Init, MPI_Finalize, MPI_Comm_rank, MPI_Bcast, MPI_COMM_WORLD, MPI_LOGICAL
-  use md_mtk, only: md_system, pr, dp
+  use md_mtk, only: md_system, pr, dp, UNIT_TEMPERATURE, TO_KCAL
   implicit none
 
   type(md_system) :: sys
+
+  !** temperature of the Monte Carlo run (K); the library has no kT of its own
+  real(pr), parameter :: temperature=298.15_pr
+  !** in kcal/mol, the unit of sys%energy
+  real(dp), parameter :: kT=temperature/UNIT_TEMPERATURE*TO_KCAL
 
   real(dp) :: pe_old,pe_new,ke_old,ke_new,e_old,e_new,arg
   real(pr) :: xrnd
@@ -26,6 +31,8 @@ program main
   nmoves=200
   nsteps=10
   icount=0
+  !** velocities at the temperature of the run, not that of the input file
+  call sys%new_velocities(temperature)
   call sys%save_state()
   do i=1,nmoves
     call sys%energy(pe_old,ke_old)
@@ -34,7 +41,7 @@ program main
     call sys%energy(pe_new,ke_new)
     e_new=pe_new+ke_new
     if(myrank == 0)then
-      arg=(e_new-e_old)/sys%kT()
+      arg=(e_new-e_old)/kT
       xrnd=sys%random_number()
       if(xrnd < exp(-arg))then
         icount=icount+1
@@ -55,7 +62,7 @@ program main
     !** positions of the current state, on rank 0: property calculations go here
     call sys%positions(rx,ry,rz)
 
-    call sys%new_velocities()
+    call sys%new_velocities(temperature)
   end do
 
   if(myrank==0)write(0,*)'icount : ',icount

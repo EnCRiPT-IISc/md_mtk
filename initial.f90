@@ -2,7 +2,7 @@ submodule(mtk_class) initial
   use, intrinsic :: iso_fortran_env, only: output_unit
   use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
   use json_module, only: json_file, json_core, json_value
-  use consts, only: lstrlen, UNIT_ENERGY, AVOGADRO_NUMBER
+  use consts, only: lstrlen, TO_KCAL
   use random, only: SetRandomNumberSeed
   use utils, only: InputFileError
   use forcefield, only: ReadForcefield, Mass
@@ -89,8 +89,8 @@ contains
       call MPI_Allreduce(mtk%eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
 
       if(myrank==0)then
-        write(sim_unit,'(i10,8f12.4)')0,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
-        write(output_unit,'(i10,8f12.4)')0,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
+        write(sim_unit,'(i10,8f12.4)')0,pe*TO_KCAL, ke*TO_KCAL, (sum(pe)+ke)*TO_KCAL
+        write(output_unit,'(i10,8f12.4)')0,pe*TO_KCAL, ke*TO_KCAL, (sum(pe)+ke)*TO_KCAL
       end if
       close(sim_unit)
     end if

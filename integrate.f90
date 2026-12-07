@@ -1,7 +1,7 @@
 submodule(mtk_class) integrate
   use, intrinsic :: iso_fortran_env, only: output_unit
   use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
-  use consts, only: AVOGADRO_NUMBER, UNIT_ENERGY
+  use consts, only: TO_KCAL
   implicit none
 
 contains
@@ -145,8 +145,8 @@ contains
           call MPI_Allreduce(eKin, ke, 1, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
 
           if(myrank==0)then
-            write(sim_unit,'(i10,8f12.4)')iterno,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
-            write(output_unit,'(i10,8f12.4)')iterno,pe*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, ke*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp, (sum(pe)+ke)*UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
+            write(sim_unit,'(i10,8f12.4)')iterno,pe*TO_KCAL, ke*TO_KCAL, (sum(pe)+ke)*TO_KCAL
+            write(output_unit,'(i10,8f12.4)')iterno,pe*TO_KCAL, ke*TO_KCAL, (sum(pe)+ke)*TO_KCAL
           end if
         end if
       end do

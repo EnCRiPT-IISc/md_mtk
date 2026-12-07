@@ -23,7 +23,7 @@ module md_mtk
   public
   private :: MPI_Comm
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
-  private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length, md_kT
+  private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length
   private :: md_random_number, md_atoms
 
   !** the same constants as in the module consts: PR is the kind of positions and
@@ -47,7 +47,6 @@ module md_mtk
     procedure :: natoms         => md_natoms
     procedure :: natom_types    => md_natom_types
     procedure :: box_length     => md_box_length
-    procedure :: kT             => md_kT
     procedure :: random_number  => md_random_number
   end type md_system
 
@@ -72,11 +71,15 @@ module md_mtk
       real(dp), intent(out) :: pe, ke
     end subroutine md_energy
 
-    !** Draws new velocities from the Maxwell-Boltzmann distribution at the input
+    !** Draws new velocities from the Maxwell-Boltzmann distribution at the current
     !** temperature (not rescaled, net momentum not removed), removes the components
     !** along the bonds of rigid molecules, and gives each rank its atoms' velocities.
-    module subroutine md_new_velocities(sys)
+    !** temperature (K), if present, first replaces the library's temperature (at
+    !** start-up the one of the input file). The change is permanent: later calls
+    !** without the argument use the new value. Give the same value on all ranks.
+    module subroutine md_new_velocities(sys,temperature)
       class(md_system), intent(inout) :: sys
+      real(pr), intent(in), optional :: temperature
     end subroutine md_new_velocities
 
     !** Stores the current configuration (positions, forces, potential energy; not the
@@ -146,12 +149,6 @@ module md_mtk
       real(pr) :: box
     end function md_box_length
 
-    !** Boltzmann constant times the input temperature, in kcal/mol
-    module function md_kT(sys) result(kT)
-      class(md_system), intent(in) :: sys
-      real(dp) :: kT
-    end function md_kT
-
     !** Uniform random number in [0,1) from the library's generator (each rank has its
     !** own stream; for a decision shared by all ranks, call on rank 0 and broadcast).
     module function md_random_number(sys) result(r)
@@ -170,7 +167,9 @@ submodule(md_mtk) md_mtk_impl
   !** the constants come from the parent module (consts.inc)
   use forcefield, only: NumberOfAtomTypes
   use random, only: RandomNumber
-  use mtk_class, only: mtk_object, mtk_snapshot, Temperature
+  !** renamed: Fortran is not case sensitive, and md_new_velocities has a dummy
+  !** argument called temperature
+  use mtk_class, only: mtk_object, mtk_snapshot, mtk_temperature=>Temperature
   implicit none
 
   !** the one system of this process
@@ -181,9 +180,6 @@ submodule(md_mtk) md_mtk_impl
   integer, save :: myrank=0
   !** global work arrays (natoms)
   real(pr), dimension(:), allocatable, save :: rx, ry, rz, vx, vy, vz
-
-  !** internal energy unit -> kcal/mol
-  real(dp), parameter :: TO_KCAL=UNIT_ENERGY*AVOGADRO_NUMBER/4184._dp
 
 contains
 
@@ -234,9 +230,15 @@ contains
     ke=ke_int*TO_KCAL
   end subroutine md_energy
 
-  module subroutine md_new_velocities(sys)
+  module subroutine md_new_velocities(sys,temperature)
     class(md_system), intent(inout) :: sys
+    real(pr), intent(in), optional :: temperature
     call stop_with(sys,'new_velocities')
+    if(present(temperature))then
+      if(temperature < 0._pr)call stop_with(sys,'new_velocities','temperature must not be negative')
+      !** the module variable of mtk_class, used by generate_velocities
+      mtk_temperature=temperature
+    end if
     !** the constraint projection needs the current positions
     call mtk%gather_positions(world,rx,ry,rz)
     if(myrank == 0)then
@@ -335,13 +337,6 @@ contains
     call stop_with(sys,'box_length')
     box=mtk%box
   end function md_box_length
-
-  module function md_kT(sys) result(kT)
-    class(md_system), intent(in) :: sys
-    real(dp) :: kT
-    call stop_with(sys,'kT')
-    kT=real(Temperature,dp)/UNIT_TEMPERATURE*TO_KCAL
-  end function md_kT
 
   module function md_random_number(sys) result(r)
     class(md_system), intent(in) :: sys
