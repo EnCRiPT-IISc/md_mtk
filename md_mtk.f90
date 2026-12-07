@@ -24,7 +24,7 @@ module md_mtk
   private :: MPI_Comm
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
   private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length, md_kT
-  private :: md_random_number
+  private :: md_random_number, md_atoms
 
   !** the same constants as in the module consts: PR is the kind of positions and
   !** velocities, DP the kind of energies
@@ -42,6 +42,7 @@ module md_mtk
     procedure :: restore_state  => md_restore_state
     procedure :: positions      => md_positions
     procedure :: set_positions  => md_set_positions
+    procedure :: atoms          => md_atoms
     procedure :: write_config   => md_write_config
     procedure :: natoms         => md_natoms
     procedure :: natom_types    => md_natom_types
@@ -110,6 +111,17 @@ module md_mtk
       class(md_system), intent(inout) :: sys
       real(pr), dimension(:), intent(in) :: x, y, z
     end subroutine md_set_positions
+
+    !** Global ID and type of all atoms; both arrays must have natoms() elements and
+    !** are filled on every rank. They do not change during a run.
+    !** ids(i) is the ID of the i-th atom of the config file. The arrays of positions
+    !** and set_positions are indexed by this ID: atom ids(i) is at x(ids(i)).
+    !** types(i) is that atom's type, an index from 1 to natom_types() into the atom
+    !** types of the force field.
+    module subroutine md_atoms(sys,ids,types)
+      class(md_system), intent(in) :: sys
+      integer, dimension(:), intent(out) :: ids, types
+    end subroutine md_atoms
 
     !** Writes the configuration (default file name: as chosen by the library).
     module subroutine md_write_config(sys,filename)
@@ -283,6 +295,18 @@ contains
     end if
     call mtk%scatter_positions(world,rx,ry,rz)
   end subroutine md_set_positions
+
+  module subroutine md_atoms(sys,ids,types)
+    class(md_system), intent(in) :: sys
+    integer, dimension(:), intent(out) :: ids, types
+    integer :: n
+    call stop_with(sys,'atoms')
+    n=mtk%NumberOfAtoms
+    if(size(ids) < n .or. size(types) < n) &
+      call stop_with(sys,'atoms','ids and types must have natoms() elements')
+    ids(1:n)=mtk%AtomId_g(1:n)
+    types(1:n)=mtk%AtomType(1:n)
+  end subroutine md_atoms
 
   module subroutine md_write_config(sys,filename)
     class(md_system), intent(inout) :: sys

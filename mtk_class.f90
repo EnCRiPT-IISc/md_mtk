@@ -15,8 +15,10 @@ module mtk_class
     private
     !** global variables
     integer, public :: NumberOfAtoms
-    integer, dimension(:), allocatable :: AtomType
-    integer, dimension(:), allocatable :: AtomId_g
+    !** type and ID of every atom, in the order of the config file; the same on all
+    !** ranks (public: read by the library interface, md_mtk)
+    integer, dimension(:), allocatable, public :: AtomType
+    integer, dimension(:), allocatable, public :: AtomId_g
 
     !** local variables (specific to a rank)
     integer :: nlocal, nghosts
