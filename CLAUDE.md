@@ -37,19 +37,25 @@ Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger 
 ## MPI scaling (Apple M-series, shared memory, 2000 steps, 6050 atoms)
 
 Benchmark inputs (`benchmark/`), wall time including start-up, median of three runs,
-measured 2026-12-03 at commit 0c474a9.
+measured 2026-12-08 at commit ad4ca3a (pair forces by reverse communication, real-to-complex
+SPME FFTs). Plain MD through the library (`sys%init`, `sys%run`); `main.f90` as it stands
+runs hybrid Monte Carlo instead.
 
 | Ranks | Grid  | Time (s) | Speedup | Efficiency |
 |-------|-------|----------|---------|------------|
-| 1     | 1×1×1 | 19.72    | 1.00×   | 100%       |
-| 2     | 2×1×1 | 10.89    | 1.81×   | 90.5%      |
-| 3     | 3×1×1 | 9.53     | 2.07×   | 69.0%      |
-| 4     | 2×2×1 | 7.48     | 2.64×   | 65.9%      |
+| 1     | 1×1×1 | 17.33    | 1.00×   | 100%       |
+| 2     | 2×1×1 | 9.33     | 1.86×   | 92.9%      |
+| 3     | 3×1×1 | 7.49     | 2.31×   | 77.1%      |
+| 4     | 2×2×1 | 6.34     | 2.73×   | 68.3%      |
 
 The laptop has 4 performance and 6 efficiency cores, so runs above 4 ranks are not
-comparable. Run-to-run spread is about ±0.4 s.
+comparable. Run-to-run spread is about ±0.5 s.
 
-What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. The neighbor build and ghost updates do not shrink in proportion. (The table predates the reverse communication of pair forces: pairs that cross a rank boundary were then computed on both ranks.)
+Before that commit (2026-12-03, commit 0c474a9) the times were 19.72, 10.89, 9.53 and
+7.48 s: pairs that cross a rank boundary were computed on both ranks, and the FFTs were
+complex.
+
+What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. The neighbor build and ghost updates do not shrink in proportion.
 
 For results on a 2-socket Xeon machine and the comparison with LAMMPS, see `LAMMPS_COMPARISON_NOTES.md`. Points from that work that matter when running elsewhere:
 - Build FFTW with optimisation (do not set `CFLAGS` when configuring it); an unoptimised FFTW made the FFTs about 7× slower.
