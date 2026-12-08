@@ -143,9 +143,12 @@ static inline __m512 fast_erfc_ps_512(__m512 x, __m512 exp_neg_x2)
  * Neighbor list entries may index ghost atoms (slot >= N, 0-based).
  * Ghost positions are already at the correct periodic image — no MIC needed.
  *
- * Newton's 3rd law:
- *   atm2 local  (a < N) : force on both atoms, full pair energy
- *   atm2 ghost  (a >= N): force on atm1 only, half pair energy
+ * Newton's 3rd law for every pair: force on both atoms and full pair energy,
+ * whether atm2 is local or ghost. The neighbor list holds a pair that crosses a
+ * rank boundary on one rank only (see nlist_create), and the caller sends the
+ * forces accumulated on ghost atoms back to their owners (ghost_force_reverse).
+ * ax, ay, az therefore cover local and ghost slots; they and ePot are zeroed by
+ * the caller, not here.
  *
  * Array layouts (Fortran column-major, 1-based → flat C pointers):
  *   list(max_buf, N)        : neighbors of atm1 at list + atm1_0 * max_buf
@@ -177,16 +180,12 @@ void forces_lj_avx_(
     float two_absp  = 2.f * (*alpha_by_sqrt_pi_p);
     /* box_p unused: ghost positions already at correct images */
 
-    *ePot = 0.0;
-    for (int i = 0; i < N; i++) { ax[i] = 0.0; ay[i] = 0.0; az[i] = 0.0; }
-
 #ifdef __AVX512F__
     /* Pre-broadcast loop-invariant scalars */
     const __m512  rcutsq_v512  = _mm512_set1_ps(rcutsq);
     const __m512  alpha_v512   = _mm512_set1_ps(alpha);
     const __m512  two_absp_v512= _mm512_set1_ps(two_absp);
     const __m512i one_i512     = _mm512_set1_epi32(1);
-    const __m512i N_v512       = _mm512_set1_epi32(N);
 #endif
 
 #ifdef __aarch64__
@@ -313,11 +312,8 @@ void forces_lj_avx_(
             fy1_acc = _mm512_fmadd_ps(fy, massinv1_v512, fy1_acc);
             fz1_acc = _mm512_fmadd_ps(fz, massinv1_v512, fz1_acc);
 
-            /* Energy: half for ghost atm2, full for local atm2 */
-            __mmask16 local_mask = _mm512_cmplt_epi32_mask(atm2_0, N_v512);
-            __m512 half_fac = _mm512_mask_blend_ps(local_mask,
-                                  _mm512_set1_ps(0.5f), _mm512_set1_ps(1.0f));
-            epot_loc += (double)_mm512_reduce_add_ps(_mm512_mul_ps(uij, half_fac));
+            /* Energy: full pair energy, whether atm2 is local or ghost */
+            epot_loc += (double)_mm512_reduce_add_ps(uij);
 
             /* Newton's 3rd law scatter — scalar over 16 lanes */
             float fx_a[16], fy_a[16], fz_a[16];
@@ -329,7 +325,7 @@ void forces_lj_avx_(
             _mm512_storeu_si512((__m512i*)type2_a, type2_0);
 
             for (int lane = 0; lane < 16; lane++) {
-                if (!((local_mask >> lane) & 1)) continue;   /* ghost — no write */
+                if (!((mask >> lane) & 1)) continue;   /* outside the cutoff */
                 int    a   = atm2_a[lane];
                 float  mi2 = massinv_arr[type2_a[lane]];
                 ax[a] -= (double)(fx_a[lane] * mi2);
@@ -431,14 +427,10 @@ void forces_lj_avx_(
                                         massinv_arr[t2], massinv_arr[t3] };
             for (int lane = 0; lane < 4; lane++) {
                 int a = atm2_a4[lane];
-                if (a < N) {
-                    epot_loc += (double)uij_a4[lane];
-                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
-                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
-                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
-                } else {
-                    epot_loc += 0.5 * (double)uij_a4[lane];
-                }
+                epot_loc += (double)uij_a4[lane];
+                ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
             }
         }
         fx1 += (double)vaddvq_f32(fx1_acc);
@@ -541,14 +533,10 @@ void forces_lj_avx_(
                 fx1 += (double)(fx_a[lane] * massinv1);
                 fy1 += (double)(fy_a[lane] * massinv1);
                 fz1 += (double)(fz_a[lane] * massinv1);
-                if (a < N) {
-                    epot_loc += u;
-                    ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
-                    ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
-                    az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
-                } else {
-                    epot_loc += 0.5 * u;
-                }
+                epot_loc += u;
+                ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
+                ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
+                az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
             }
         }
         } /* SSE block */
@@ -582,14 +570,10 @@ void forces_lj_avx_(
             fx1 += (double)(fij * rxij * massinv1);
             fy1 += (double)(fij * ryij * massinv1);
             fz1 += (double)(fij * rzij * massinv1);
-            if (a < N) {
-                epot_loc += (double)uij;
-                ax[a] -= (double)(fij * rxij * massinv_arr[t]);
-                ay[a] -= (double)(fij * ryij * massinv_arr[t]);
-                az[a] -= (double)(fij * rzij * massinv_arr[t]);
-            } else {
-                epot_loc += 0.5 * (double)uij;
-            }
+            epot_loc += (double)uij;
+            ax[a] -= (double)(fij * rxij * massinv_arr[t]);
+            ay[a] -= (double)(fij * ryij * massinv_arr[t]);
+            az[a] -= (double)(fij * rzij * massinv_arr[t]);
         }
 
         ax[atm1_0] += fx1;
@@ -646,7 +630,6 @@ void forces_lj_mdf_avx_(
     const __m512  alpha_v512    = _mm512_set1_ps(alpha);
     const __m512  two_absp_v512 = _mm512_set1_ps(two_absp);
     const __m512i one_i512      = _mm512_set1_epi32(1);
-    const __m512i N_v512        = _mm512_set1_epi32(N);
     const __m512  r_mdf_v512    = _mm512_set1_ps(r_mdf);
     const __m512  inv_dr_v512   = _mm512_set1_ps(inv_delta_r);
 #endif
@@ -787,10 +770,8 @@ void forces_lj_mdf_avx_(
             fy1_acc = _mm512_fmadd_ps(fy, massinv1_v512, fy1_acc);
             fz1_acc = _mm512_fmadd_ps(fz, massinv1_v512, fz1_acc);
 
-            __mmask16 local_mask = _mm512_cmplt_epi32_mask(atm2_0, N_v512);
-            __m512 half_fac = _mm512_mask_blend_ps(local_mask,
-                                  _mm512_set1_ps(0.5f), _mm512_set1_ps(1.0f));
-            epot_loc += (double)_mm512_reduce_add_ps(_mm512_mul_ps(uij, half_fac));
+            /* Energy: full pair energy, whether atm2 is local or ghost */
+            epot_loc += (double)_mm512_reduce_add_ps(uij);
 
             float fx_a[16], fy_a[16], fz_a[16];
             int   atm2_a[16], type2_a[16];
@@ -801,7 +782,7 @@ void forces_lj_mdf_avx_(
             _mm512_storeu_si512((__m512i*)type2_a, type2_0);
 
             for (int lane = 0; lane < 16; lane++) {
-                if (!((local_mask >> lane) & 1)) continue;
+                if (!((mask >> lane) & 1)) continue;   /* outside the cutoff */
                 int   a   = atm2_a[lane];
                 float mi2 = massinv_arr[type2_a[lane]];
                 ax[a] -= (double)(fx_a[lane] * mi2);
@@ -915,14 +896,10 @@ void forces_lj_mdf_avx_(
                                         massinv_arr[t2], massinv_arr[t3] };
             for (int lane = 0; lane < 4; lane++) {
                 int a = atm2_a4[lane];
-                if (a < N) {
-                    epot_loc += (double)uij_a4[lane];
-                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
-                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
-                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
-                } else {
-                    epot_loc += 0.5 * (double)uij_a4[lane];
-                }
+                epot_loc += (double)uij_a4[lane];
+                ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
             }
         }
         fx1 += (double)vaddvq_f32(fx1_acc);
@@ -1039,14 +1016,10 @@ void forces_lj_mdf_avx_(
                 fx1 += (double)(fx_a[lane] * massinv1);
                 fy1 += (double)(fy_a[lane] * massinv1);
                 fz1 += (double)(fz_a[lane] * massinv1);
-                if (a < N) {
-                    epot_loc += u;
-                    ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
-                    ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
-                    az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
-                } else {
-                    epot_loc += 0.5 * u;
-                }
+                epot_loc += u;
+                ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
+                ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
+                az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
             }
         }
         } /* SSE block */
@@ -1090,14 +1063,10 @@ void forces_lj_mdf_avx_(
             fx1 += (double)(fij * rxij * massinv1);
             fy1 += (double)(fij * ryij * massinv1);
             fz1 += (double)(fij * rzij * massinv1);
-            if (a < N) {
-                epot_loc += (double)uij;
-                ax[a] -= (double)(fij * rxij * massinv_arr[t]);
-                ay[a] -= (double)(fij * ryij * massinv_arr[t]);
-                az[a] -= (double)(fij * rzij * massinv_arr[t]);
-            } else {
-                epot_loc += 0.5 * (double)uij;
-            }
+            epot_loc += (double)uij;
+            ax[a] -= (double)(fij * rxij * massinv_arr[t]);
+            ay[a] -= (double)(fij * ryij * massinv_arr[t]);
+            az[a] -= (double)(fij * rzij * massinv_arr[t]);
         }
 
         ax[atm1_0] += fx1;
@@ -1145,7 +1114,6 @@ void forces_buck_avx_(
     const __m512  alpha_v512    = _mm512_set1_ps(alpha);
     const __m512  two_absp_v512 = _mm512_set1_ps(two_absp);
     const __m512i one_i512      = _mm512_set1_epi32(1);
-    const __m512i N_v512        = _mm512_set1_epi32(N);
 #endif
 
 #ifdef __aarch64__
@@ -1266,10 +1234,8 @@ void forces_buck_avx_(
             fy1_acc = _mm512_fmadd_ps(fy, massinv1_v512, fy1_acc);
             fz1_acc = _mm512_fmadd_ps(fz, massinv1_v512, fz1_acc);
 
-            __mmask16 local_mask = _mm512_cmplt_epi32_mask(atm2_0, N_v512);
-            __m512 half_fac = _mm512_mask_blend_ps(local_mask,
-                                  _mm512_set1_ps(0.5f), _mm512_set1_ps(1.0f));
-            epot_loc += (double)_mm512_reduce_add_ps(_mm512_mul_ps(uij, half_fac));
+            /* Energy: full pair energy, whether atm2 is local or ghost */
+            epot_loc += (double)_mm512_reduce_add_ps(uij);
 
             float fx_a[16], fy_a[16], fz_a[16];
             int   atm2_a[16], type2_a[16];
@@ -1280,7 +1246,7 @@ void forces_buck_avx_(
             _mm512_storeu_si512((__m512i*)type2_a, type2_0);
 
             for (int lane = 0; lane < 16; lane++) {
-                if (!((local_mask >> lane) & 1)) continue;
+                if (!((mask >> lane) & 1)) continue;   /* outside the cutoff */
                 int   a   = atm2_a[lane];
                 float mi2 = massinv_arr[type2_a[lane]];
                 ax[a] -= (double)(fx_a[lane] * mi2);
@@ -1383,14 +1349,10 @@ void forces_buck_avx_(
                                         massinv_arr[t2], massinv_arr[t3] };
             for (int lane = 0; lane < 4; lane++) {
                 int a = atm2_a4[lane];
-                if (a < N) {
-                    epot_loc += (double)uij_a4[lane];
-                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
-                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
-                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
-                } else {
-                    epot_loc += 0.5 * (double)uij_a4[lane];
-                }
+                epot_loc += (double)uij_a4[lane];
+                ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
             }
         }
         fx1 += (double)vaddvq_f32(fx1_acc);
@@ -1503,14 +1465,10 @@ void forces_buck_avx_(
                 fx1 += (double)(fx_a[lane] * massinv1);
                 fy1 += (double)(fy_a[lane] * massinv1);
                 fz1 += (double)(fz_a[lane] * massinv1);
-                if (a < N) {
-                    epot_loc += u;
-                    ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
-                    ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
-                    az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
-                } else {
-                    epot_loc += 0.5 * u;
-                }
+                epot_loc += u;
+                ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
+                ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
+                az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
             }
         }
         } /* SSE block */
@@ -1545,14 +1503,10 @@ void forces_buck_avx_(
             fx1 += (double)(fij * rxij * massinv1);
             fy1 += (double)(fij * ryij * massinv1);
             fz1 += (double)(fij * rzij * massinv1);
-            if (a < N) {
-                epot_loc += (double)uij;
-                ax[a] -= (double)(fij * rxij * massinv_arr[t]);
-                ay[a] -= (double)(fij * ryij * massinv_arr[t]);
-                az[a] -= (double)(fij * rzij * massinv_arr[t]);
-            } else {
-                epot_loc += 0.5 * (double)uij;
-            }
+            epot_loc += (double)uij;
+            ax[a] -= (double)(fij * rxij * massinv_arr[t]);
+            ay[a] -= (double)(fij * ryij * massinv_arr[t]);
+            az[a] -= (double)(fij * rzij * massinv_arr[t]);
         }
 
         ax[atm1_0] += fx1;
@@ -1604,7 +1558,6 @@ void forces_buck_mdf_avx_(
     const __m512  alpha_v512    = _mm512_set1_ps(alpha);
     const __m512  two_absp_v512 = _mm512_set1_ps(two_absp);
     const __m512i one_i512      = _mm512_set1_epi32(1);
-    const __m512i N_v512        = _mm512_set1_epi32(N);
     const __m512  r_mdf_v512    = _mm512_set1_ps(r_mdf);
     const __m512  inv_dr_v512   = _mm512_set1_ps(inv_delta_r);
 #endif
@@ -1755,10 +1708,8 @@ void forces_buck_mdf_avx_(
             fy1_acc = _mm512_fmadd_ps(fy, massinv1_v512, fy1_acc);
             fz1_acc = _mm512_fmadd_ps(fz, massinv1_v512, fz1_acc);
 
-            __mmask16 local_mask = _mm512_cmplt_epi32_mask(atm2_0, N_v512);
-            __m512 half_fac = _mm512_mask_blend_ps(local_mask,
-                                  _mm512_set1_ps(0.5f), _mm512_set1_ps(1.0f));
-            epot_loc += (double)_mm512_reduce_add_ps(_mm512_mul_ps(uij, half_fac));
+            /* Energy: full pair energy, whether atm2 is local or ghost */
+            epot_loc += (double)_mm512_reduce_add_ps(uij);
 
             float fx_a[16], fy_a[16], fz_a[16];
             int   atm2_a[16], type2_a[16];
@@ -1769,7 +1720,7 @@ void forces_buck_mdf_avx_(
             _mm512_storeu_si512((__m512i*)type2_a, type2_0);
 
             for (int lane = 0; lane < 16; lane++) {
-                if (!((local_mask >> lane) & 1)) continue;
+                if (!((mask >> lane) & 1)) continue;   /* outside the cutoff */
                 int   a   = atm2_a[lane];
                 float mi2 = massinv_arr[type2_a[lane]];
                 ax[a] -= (double)(fx_a[lane] * mi2);
@@ -1890,14 +1841,10 @@ void forces_buck_mdf_avx_(
                                         massinv_arr[t2], massinv_arr[t3] };
             for (int lane = 0; lane < 4; lane++) {
                 int a = atm2_a4[lane];
-                if (a < N) {
-                    epot_loc += (double)uij_a4[lane];
-                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
-                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
-                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
-                } else {
-                    epot_loc += 0.5 * (double)uij_a4[lane];
-                }
+                epot_loc += (double)uij_a4[lane];
+                ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
             }
         }
         fx1 += (double)vaddvq_f32(fx1_acc);
@@ -2029,14 +1976,10 @@ void forces_buck_mdf_avx_(
                 fx1 += (double)(fx_a[lane] * massinv1);
                 fy1 += (double)(fy_a[lane] * massinv1);
                 fz1 += (double)(fz_a[lane] * massinv1);
-                if (a < N) {
-                    epot_loc += u;
-                    ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
-                    ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
-                    az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
-                } else {
-                    epot_loc += 0.5 * u;
-                }
+                epot_loc += u;
+                ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
+                ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
+                az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
             }
         }
         } /* SSE block */
@@ -2082,14 +2025,10 @@ void forces_buck_mdf_avx_(
             fx1 += (double)(fij * rxij * massinv1);
             fy1 += (double)(fij * ryij * massinv1);
             fz1 += (double)(fij * rzij * massinv1);
-            if (a < N) {
-                epot_loc += (double)uij;
-                ax[a] -= (double)(fij * rxij * massinv_arr[t]);
-                ay[a] -= (double)(fij * ryij * massinv_arr[t]);
-                az[a] -= (double)(fij * rzij * massinv_arr[t]);
-            } else {
-                epot_loc += 0.5 * (double)uij;
-            }
+            epot_loc += (double)uij;
+            ax[a] -= (double)(fij * rxij * massinv_arr[t]);
+            ay[a] -= (double)(fij * ryij * massinv_arr[t]);
+            az[a] -= (double)(fij * rzij * massinv_arr[t]);
         }
 
         ax[atm1_0] += fx1;
@@ -2137,7 +2076,6 @@ void forces_coul_avx_(
     const __m512  alpha_v512    = _mm512_set1_ps(alpha);
     const __m512  two_absp_v512 = _mm512_set1_ps(two_absp);
     const __m512i one_i512      = _mm512_set1_epi32(1);
-    const __m512i N_v512        = _mm512_set1_epi32(N);
 #endif
 
 #ifdef __aarch64__
@@ -2235,10 +2173,8 @@ void forces_coul_avx_(
             fy1_acc = _mm512_fmadd_ps(fy, massinv1_v512, fy1_acc);
             fz1_acc = _mm512_fmadd_ps(fz, massinv1_v512, fz1_acc);
 
-            __mmask16 local_mask = _mm512_cmplt_epi32_mask(atm2_0, N_v512);
-            __m512 half_fac = _mm512_mask_blend_ps(local_mask,
-                                  _mm512_set1_ps(0.5f), _mm512_set1_ps(1.0f));
-            epot_loc += (double)_mm512_reduce_add_ps(_mm512_mul_ps(uij, half_fac));
+            /* Energy: full pair energy, whether atm2 is local or ghost */
+            epot_loc += (double)_mm512_reduce_add_ps(uij);
 
             float fx_a[16], fy_a[16], fz_a[16];
             int   atm2_a[16], type2_a[16];
@@ -2249,7 +2185,7 @@ void forces_coul_avx_(
             _mm512_storeu_si512((__m512i*)type2_a, type2_0);
 
             for (int lane = 0; lane < 16; lane++) {
-                if (!((local_mask >> lane) & 1)) continue;
+                if (!((mask >> lane) & 1)) continue;   /* outside the cutoff */
                 int   a   = atm2_a[lane];
                 float mi2 = massinv_arr[type2_a[lane]];
                 ax[a] -= (double)(fx_a[lane] * mi2);
@@ -2336,14 +2272,10 @@ void forces_coul_avx_(
                                         massinv_arr[t2], massinv_arr[t3] };
             for (int lane = 0; lane < 4; lane++) {
                 int a = atm2_a4[lane];
-                if (a < N) {
-                    epot_loc += (double)uij_a4[lane];
-                    ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
-                    ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
-                    az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
-                } else {
-                    epot_loc += 0.5 * (double)uij_a4[lane];
-                }
+                epot_loc += (double)uij_a4[lane];
+                ax[a] -= (double)(fx_a4[lane] * mi2_a4[lane]);
+                ay[a] -= (double)(fy_a4[lane] * mi2_a4[lane]);
+                az[a] -= (double)(fz_a4[lane] * mi2_a4[lane]);
             }
         }
         fx1 += (double)vaddvq_f32(fx1_acc);
@@ -2424,14 +2356,10 @@ void forces_coul_avx_(
                 fx1 += (double)(fx_a[lane] * massinv1);
                 fy1 += (double)(fy_a[lane] * massinv1);
                 fz1 += (double)(fz_a[lane] * massinv1);
-                if (a < N) {
-                    epot_loc += u;
-                    ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
-                    ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
-                    az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
-                } else {
-                    epot_loc += 0.5 * u;
-                }
+                epot_loc += u;
+                ax[a] -= (double)(fx_a[lane] * mi2_a[lane]);
+                ay[a] -= (double)(fy_a[lane] * mi2_a[lane]);
+                az[a] -= (double)(fz_a[lane] * mi2_a[lane]);
             }
         }
         } /* SSE block */
@@ -2460,14 +2388,10 @@ void forces_coul_avx_(
             fx1 += (double)(fij * rxij * massinv1);
             fy1 += (double)(fij * ryij * massinv1);
             fz1 += (double)(fij * rzij * massinv1);
-            if (a < N) {
-                epot_loc += (double)uij;
-                ax[a] -= (double)(fij * rxij * massinv_arr[t]);
-                ay[a] -= (double)(fij * ryij * massinv_arr[t]);
-                az[a] -= (double)(fij * rzij * massinv_arr[t]);
-            } else {
-                epot_loc += 0.5 * (double)uij;
-            }
+            epot_loc += (double)uij;
+            ax[a] -= (double)(fij * rxij * massinv_arr[t]);
+            ay[a] -= (double)(fij * ryij * massinv_arr[t]);
+            az[a] -= (double)(fij * rzij * massinv_arr[t]);
         }
 
         ax[atm1_0] += fx1;

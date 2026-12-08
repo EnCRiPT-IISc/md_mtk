@@ -93,7 +93,7 @@ contains
     integer :: j, iy, iz, ixlo, ixhi
     integer :: inx, iny, inz
     integer :: atm, atm1, atm2
-    integer :: nc, ncell_tot, c, row, ntot, id1, ne
+    integer :: nc, ncell_tot, c, row, ntot, id1, id2, ne, ptype
     real(pr) :: x1, y1, z1, lo, dmin, dz2, dyz2, xr, tol
     integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
     real(pr) :: rxij, ryij, rzij, rijsq
@@ -161,6 +161,15 @@ contains
       !** build neighbor list (local atoms only)
       !** list_* entries beyond Total_*(atm) are stale and never read, so the
       !** lists are not zeroed here.
+      !** A pair of two local atoms is listed once (atm2 > atm1). A pair of a local
+      !** atom and a ghost is seen by two ranks (or twice by one rank that is its own
+      !** neighbor), each time with the other atom as the ghost. For the styles whose
+      !** kernels apply Newton's third law to ghosts (all but sw2 and mw) it is listed
+      !** only once, chosen from the global IDs so that both sides agree without
+      !** communication: the atom with the smaller ID lists the pair if the sum of the
+      !** IDs is even, the other one if it is odd. An atom and its own periodic image
+      !** are told apart by position. The force on the ghost goes back to its owner
+      !** in ghost_force_reverse.
       !** For each local atom the 5x5 rows of cells around it are scanned. A row whose
       !** cells are all further than rskin in y,z is skipped, and the x range of a row
       !** is cut to the cells the cutoff sphere can reach. Cells of a row are contiguous
@@ -209,8 +218,21 @@ contains
                 if(ne > 0)then
                   if(any(excl(1:ne,id1) == AtomId(atm2)))cycle
                 end if
-                type2=AtomType(AtomId(atm2))
-                select case (PairPotential%pair_type_idx(type1,type2))
+                id2=AtomId(atm2)
+                type2=AtomType(id2)
+                ptype=PairPotential%pair_type_idx(type1,type2)
+                if(atm2 > nlocal .and. ptype /= PAIR_SW2 .and. ptype /= PAIR_MW)then
+                  if(id1 /= id2)then
+                    if((id1 < id2) .neqv. (iand(id1+id2,1) == 0))cycle
+                  else if(rzij /= 0._pr)then
+                    if(rzij > 0._pr)cycle
+                  else if(ryij /= 0._pr)then
+                    if(ryij > 0._pr)cycle
+                  else
+                    if(rxij > 0._pr)cycle
+                  end if
+                end if
+                select case (ptype)
                 case (PAIR_LJ)
                   k_lj=k_lj+1
                   nlist%list_lj(k_lj,atm1)=atm2

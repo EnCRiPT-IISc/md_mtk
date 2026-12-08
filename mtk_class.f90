@@ -67,6 +67,7 @@ module mtk_class
     procedure, private :: ghost_exchange
     procedure, private :: migrate_particles
     procedure, private :: ghost_update
+    procedure, private :: ghost_force_reverse
     procedure, private :: build_atom_index_map
     procedure, private :: ghost_update_bonded
     procedure, private :: set_bonded_ghost_range
@@ -220,6 +221,11 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
     end subroutine migrate_particles
 
+    module subroutine ghost_force_reverse(mtk,fx,fy,fz)
+      class(mtk_object), intent(inout) :: mtk
+      real(dp), dimension(:), intent(inout) :: fx, fy, fz
+    end subroutine ghost_force_reverse
+
     module subroutine ghost_update(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine ghost_update
@@ -372,7 +378,7 @@ module mtk_class
   private :: scatter_positions
   private :: compute_kinetic_energy, init_snapshot, save_snapshot, restore_snapshot
   private :: setup_mpi_domain, distribute_particles, ghost_exchange, migrate_particles
-  private :: ghost_update, ghost_update_bonded, build_atom_index_map
+  private :: ghost_update, ghost_update_bonded, ghost_force_reverse, build_atom_index_map
   private :: set_bonded_ghost_range, check_bonded_ghosts
   private :: rigid_init, rigid_place, rigid_report, build_rigid_local
   private :: settle_positions, settle_velocities, rigid_start_velocities, constrain_velocities

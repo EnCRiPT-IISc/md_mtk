@@ -49,7 +49,7 @@ measured 2026-12-03 at commit 0c474a9.
 The laptop has 4 performance and 6 efficiency cores, so runs above 4 ranks are not
 comparable. Run-to-run spread is about ±0.4 s.
 
-What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. Pairs that cross a rank boundary are computed on both ranks, and the neighbor build and ghost updates do not shrink in proportion.
+What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. The neighbor build and ghost updates do not shrink in proportion. (The table predates the reverse communication of pair forces: pairs that cross a rank boundary were then computed on both ranks.)
 
 For results on a 2-socket Xeon machine and the comparison with LAMMPS, see `LAMMPS_COMPARISON_NOTES.md`. Points from that work that matter when running elsewhere:
 - Build FFTW with optimisation (do not set `CFLAGS` when configuring it); an unoptimised FFTW made the FFTs about 7× slower.
@@ -149,18 +149,20 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - 4th-order B-spline charge spreading onto a `Kf×Kf×Kf` grid (Kf ≈ box/1.0, even).
 - **Distributed slab FFT via FFTW-MPI**: each rank owns `local_n0` contiguous z-planes of the grid.
   - Each rank spreads local atoms onto its own real-valued **brick** `Qbrick`: the part of the grid its atoms touch (sub-domain + 3 stencil planes below + an atom-drift margin), stored 1D with periodic local indexing (`brick_lo`, `brick_n`, `brick_stencil`).
-  - Brick → FFT layout: each rank sends every FFT rank only the brick cells that rank owns (`MPI_Isend`/`MPI_Irecv`, precomputed index lists `b_idx`/`f_idx`); owners sum into `Q_slab`.
-  - `fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)` — distributed 3D forward FFT (internal all-to-all).
-  - k-space energy: `fac * sum_kl PSI * |Qinv_slab|^2` accumulated locally, then `MPI_Allreduce`.
+  - Brick → FFT layout: each rank sends every FFT rank only the brick cells that rank owns (`MPI_Isend`/`MPI_Irecv`, precomputed index lists `b_idx`/`f_idx`); owners sum into `Q_slab`. The messages are single precision (`MPI_REAL`): the B-spline weights that fill and read the grid are `real32`, so nothing is lost.
+  - **Real-to-complex FFTs in transposed layout.** `Q_slab(x,y,z)` is real, with `Kf+2` entries along x (FFTW's r2c padding; `f_idx` uses that stride). `Qinv_slab(x,z,y)` is its transform: x = 1..`Kf/2+1`, all z, and this rank's y-planes (`local_n1`, `local_1_start`).
+  - `fftw_mpi_execute_dft_r2c(Plan_f, Q_slab, Qinv_slab)` — forward, planned with `FFTW_MPI_TRANSPOSED_OUT`.
+  - k-space energy: `fac * sum psi_wgt(i) * PSI * |Qinv_slab|^2` accumulated locally, then `MPI_Allreduce`. `psi_wgt` is 1 for the first and last x index and 2 for the others (the half of k-space that is not stored).
   - PSI multiply: `Qinv_slab = PSI * Qinv_slab`.
-  - `fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)` — distributed backward FFT.
-  - FFT layout → brick: the same lists in reverse return `real(Qinv_slab)` to each brick; non-blocking, overlapped with the self-energy and intramolecular loops. Force interpolation reads `Qbrick`.
+  - `fftw_mpi_execute_dft_c2r(Plan_b, Qinv_slab, Q_slab)` — backward, planned with `FFTW_MPI_TRANSPOSED_IN`; the result is real.
+  - FFT layout → brick: the same lists in reverse return `Q_slab` to each brick; non-blocking, overlapped with the self-energy and intramolecular loops. Force interpolation reads `Qbrick`.
+  - Compared with complex transforms in the natural layout, this halves the FFT work and data and drops one global transpose per direction. One forward + backward pair on the 40³ grid (2×64-core EPYC): 200 / 265 / 190 µs before, 89 / 78 / 70 µs after, at 8 / 16 / 24 ranks.
 - The transfer lists are built once in `Initialize_spme4` by `brick_box_overlap` from each rank's brick and each rank's FFT box (`fft_box`). The FFT layout enters only through `fft_box`, so a pencil FFT would only need to fill that table differently.
 - The spreading loop aborts with an error if an atom's stencil falls outside the brick (atom drifted further than the margin half the neighbor skin + half a grid spacing, which mirrors the rebuild test in `nlist_update`).
-- PSI (influence function) computed only for each rank's k-slab in `Initialize_spme4`.
+- PSI (influence function) computed only for each rank's k-slab in `Initialize_spme4`, in the layout of `Qinv_slab`. Its expression is symmetric in the three directions, so the transposed layout changes only the loop bounds.
 - B-spline coefficients (`A`, `AAX`) are **recomputed** in the force-interpolation pass from the fractional coordinate `u`; the old `dQdx(3,4,4,4,nlocal)` staging array was eliminated (commit `3e5eeb1`).
 - Self-energy and intramolecular corrections accumulated into `ePot_self`, then `MPI_Allreduce`'d once.
-- Key: use `fftw_mpi_execute_dft` (not `fftw_execute_dft`) for MPI plans — the serial new-array execute silently produces zeros on MPI plans.
+- Key: use the `fftw_mpi_execute_*` routines (not `fftw_execute_*`) for MPI plans — the serial new-array execute silently produces zeros on MPI plans.
 
 ### Pair kernels (`forces_avx.c`)
 Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
@@ -178,7 +180,15 @@ All kernels share the same loop structure:
 - **aarch64 (Apple Silicon)**: native NEON 4-wide inner loop (`<arm_neon.h>`, FMA) → scalar tail; uses `fast_exp_neon` / `fast_erfc_neon` instead of `sse2neon.h`
 - **x86 non-AVX-512**: SSE 4-wide → scalar tail
 
-Outer loop over local atoms; inner loop over neighbors. Local–local pairs: full energy, Newton's 3rd law applied to both atoms. Local–ghost pairs: half energy, force on local atom only. Kernels accumulate into Fortran-zeroed `ax/ay/az/ePot` arrays — they do not reset them on entry.
+Outer loop over local atoms; inner loop over neighbors. Every pair, local–local or local–ghost, gets its full energy and Newton's 3rd law on both atoms. Kernels accumulate into Fortran-zeroed arrays — they do not reset them on entry.
+
+**Cross-boundary pairs are computed once** (reverse communication):
+- `nlist_create` lists a local–ghost pair on one rank only, chosen from the global IDs so that both sides agree without communication: the atom with the smaller ID lists the pair if the sum of the IDs is even, the other one if it is odd. An atom and its own periodic image are told apart by position. The rule also holds when a rank is its own neighbor (1 rank, or one domain along a dimension).
+- `compute_forces_pair` gives the kernels the work arrays `pair_ax/ay/az` (`forces.f90`), which cover local and ghost slots, then calls `ghost_force_reverse` (`mpi_domain.f90`) and copies the local part to column 5 of `ax/ay/az`.
+- `ghost_force_reverse` is `ghost_update` run backwards with the same saved metadata: dimensions and hops in reverse order, the slots that received positions send forces (`real64`, through `exch_d`), and the atoms of `idx_lo`/`idx_hi` accumulate what comes back.
+- The full ghost shell is still needed on every side, because either rank may be the one that lists a pair.
+- `sw2` and `mw` (Fortran, three-body for `mw`) keep the older convention: a pair with a ghost is listed on both ranks, each takes the force on its own atom and half the pair energy.
+- Measured on SPC/E water (6000 atoms, 2×64-core EPYC, 10000 steps, 2026-12-08): 32.5 → 27.0 s at 8 ranks, 20.6 → 17.5 s at 16, 15.4 → 13.3 s at 24. With the r2c FFTs and single-precision grid messages on top: 25.4, 15.1 and 11.4 s.
 
 The MDF taper applies a smooth polynomial to zero the potential between `r_mdf` and `rcut`:
 `fx = (1-x)³(1+3x+6x²)`, `x = (r-r_mdf)/(rcut-r_mdf)`, applied to both U and F.

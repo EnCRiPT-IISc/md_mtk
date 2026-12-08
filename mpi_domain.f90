@@ -10,7 +10,8 @@ submodule(mtk_class) mpi_domain
   !*************************************************************************
   use mpi_f08, only: MPI_Comm_size, MPI_Comm_rank, MPI_Dims_create, MPI_Cart_create, MPI_Cart_coords, &
     MPI_Cart_shift, MPI_Cart_rank, MPI_Send, MPI_Recv, MPI_Sendrecv, MPI_Bcast, MPI_Gather, MPI_Gatherv, &
-    MPI_Abort, MPI_Finalize, MPI_INTEGER, MPI_REAL, MPI_STATUS_IGNORE, MPI_Allreduce, MPI_IN_PLACE, MPI_SUM
+    MPI_Abort, MPI_Finalize, MPI_INTEGER, MPI_REAL, MPI_DOUBLE_PRECISION, MPI_STATUS_IGNORE, MPI_Allreduce, &
+    MPI_IN_PLACE, MPI_SUM
   implicit none
 
   integer, dimension(3) :: dims, coords
@@ -26,6 +27,9 @@ submodule(mtk_class) mpi_domain
   real(pr) :: wrap_lo_off(3), wrap_hi_off(3)
 
   real(pr), dimension(:,:), allocatable :: slo, shi, rlo, rhi
+  ! Buffers of ghost_force_reverse: forces sent back to the high / low neighbor and
+  ! forces received for the atoms of idx_lo / idx_hi
+  real(dp), dimension(:,:), allocatable :: fs_hi, fs_lo, fr_lo, fr_hi
   integer, dimension(:), allocatable :: gslo, gshi, grlo, grhi
   real(pr), dimension(:,:), allocatable :: slo_m, shi_m, rlo_m, rhi_m
   integer, dimension(:), allocatable :: gslo_m, gshi_m, grlo_m, grhi_m
@@ -116,6 +120,7 @@ contains
       vol=box**3
       max_buf=int(ghost_vol/vol*real(NumberOfAtoms,pr))*2   !** Twice the average number
       allocate(slo(3,max_buf), shi(3,max_buf), rlo(3,max_buf), rhi(3,max_buf))
+      allocate(fs_hi(3,max_buf), fs_lo(3,max_buf), fr_lo(3,max_buf), fr_hi(3,max_buf))
       allocate(gslo(max_buf), gshi(max_buf), grlo(max_buf), grhi(max_buf))
       allocate(idx_lo(max_buf*nhop_max,3), idx_hi(max_buf*nhop_max,3))
       allocate(nsb_lo_sv(nhop_max,3), nsb_hi_sv(nhop_max,3), nrb_lo_sv(nhop_max,3), nrb_hi_sv(nhop_max,3))
@@ -573,6 +578,59 @@ contains
   end subroutine ghost_update_bonded
 
   !---------------------------------------------------------------------------
+  ! Reverse communication: send the forces accumulated on ghost atoms back to
+  ! the ranks that own the atoms, and add them there.
+  ! fx, fy, fz cover local and ghost slots (1:nlocal+nghosts). The pair kernels
+  ! apply Newton's third law to ghost neighbors, and a pair that crosses a rank
+  ! boundary is listed on one rank only (see nlist_create), so the owner of the
+  ! ghost gets its share of the force only through this routine.
+  ! It is ghost_update run backwards, with the metadata of the last
+  ! ghost_exchange: dimensions and hops in reverse order, the slots that
+  ! received positions now send forces, and the atoms that were sent (idx_lo,
+  ! idx_hi) accumulate what comes back. Such an atom can itself be a ghost of
+  ! an earlier dimension or hop; its total then travels on in a later step.
+  ! On return fx, fy, fz of the local atoms are complete; the ghost entries are
+  ! of no further use.
+  !---------------------------------------------------------------------------
+  module subroutine ghost_force_reverse(mtk,fx,fy,fz)
+    class(mtk_object), intent(inout) :: mtk
+    real(dp), dimension(:), intent(inout) :: fx, fy, fz
+
+    integer :: d, h, i, k, slot, off_lo, off_hi
+
+    do d = 3, 1, -1
+      off_lo = sum(ns_lo_sv(1:nhop(d),d));  off_hi = sum(ns_hi_sv(1:nhop(d),d))
+      do h = nhop(d), 1, -1
+        !** start of hop h in the send-index lists
+        off_lo = off_lo - ns_lo_sv(h,d);  off_hi = off_hi - ns_hi_sv(h,d)
+        do i = 1, nr_hi_sv(h,d)
+          slot = recv_hi_slot(h,d) + i - 1
+          fs_hi(1,i) = fx(slot);  fs_hi(2,i) = fy(slot);  fs_hi(3,i) = fz(slot)
+        end do
+        do i = 1, nr_lo_sv(h,d)
+          slot = recv_lo_slot(h,d) + i - 1
+          fs_lo(1,i) = fx(slot);  fs_lo(2,i) = fy(slot);  fs_lo(3,i) = fz(slot)
+        end do
+
+        !** ghosts that came from the high neighbor go back to it; what the low
+        !** neighbor returns belongs to the atoms sent to it (idx_lo), and vice versa
+        call exch_d(fs_hi, fr_lo, 3, nr_hi_sv(h,d), ns_lo_sv(h,d), face_neighbors(2*d), face_neighbors(2*d-1), 230+d)
+        call exch_d(fs_lo, fr_hi, 3, nr_lo_sv(h,d), ns_hi_sv(h,d), face_neighbors(2*d-1), face_neighbors(2*d), 240+d)
+
+        do k = 1, ns_lo_sv(h,d)
+          i = idx_lo(off_lo+k, d)
+          fx(i) = fx(i) + fr_lo(1,k);  fy(i) = fy(i) + fr_lo(2,k);  fz(i) = fz(i) + fr_lo(3,k)
+        end do
+        do k = 1, ns_hi_sv(h,d)
+          i = idx_hi(off_hi+k, d)
+          fx(i) = fx(i) + fr_hi(1,k);  fy(i) = fy(i) + fr_hi(2,k);  fz(i) = fz(i) + fr_hi(3,k)
+        end do
+      end do
+    end do
+
+  end subroutine ghost_force_reverse
+
+  !---------------------------------------------------------------------------
   ! Exchange helpers for ghost exchange and migration: send to rank dest, receive
   ! from rank src. With a single domain along a dimension a rank is its own
   ! neighbor on both sides; the data is then copied directly, without MPI
@@ -602,6 +660,19 @@ contains
                         CART_COMM, MPI_STATUS_IGNORE, ierr)
     end if
   end subroutine exch_r
+
+  subroutine exch_d(sbuf, rbuf, nrow, ns, nr, dest, src, tag)
+    integer, intent(in)     :: nrow, ns, nr, dest, src, tag
+    real(dp), intent(in)    :: sbuf(nrow,*)
+    real(dp), intent(inout) :: rbuf(nrow,*)
+    integer :: ierr
+    if (dest == myrank .and. src == myrank) then
+      rbuf(:,1:ns) = sbuf(:,1:ns)
+    else
+      call mpi_sendrecv(sbuf, nrow*ns, MPI_DOUBLE_PRECISION, dest, tag, rbuf, nrow*nr, MPI_DOUBLE_PRECISION, src, tag, &
+                        CART_COMM, MPI_STATUS_IGNORE, ierr)
+    end if
+  end subroutine exch_d
 
   subroutine exch_i(sbuf, rbuf, ns, nr, dest, src, tag)
     integer, intent(in)    :: ns, nr, dest, src, tag

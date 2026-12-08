@@ -3,25 +3,38 @@ submodule(mtk_class) forces
   !** named imports: Open MPI's mpi_f08 also exports iso_c_binding names (c_ptr, ...),
   !** which gfortran treats as different from the ones imported above
   use mpi_f08, only: MPI_Request, MPI_Allgather, MPI_Allreduce, MPI_Isend, MPI_Irecv, MPI_Waitall, &
-    MPI_Abort, MPI_INTEGER, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_IN_PLACE, MPI_STATUSES_IGNORE
+    MPI_Abort, MPI_INTEGER, MPI_REAL, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_IN_PLACE, MPI_STATUSES_IGNORE
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, PI, TWOPI, K_COULOMB, TO_KCAL
   use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
   use utils, only: CROSS_PRODUCT
-  use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d, fftw_mpi_plan_dft_3d, &
-                       fftw_mpi_execute_dft, &
-                       FFTW_FORWARD, FFTW_BACKWARD, FFTW_MEASURE, fftw_alloc_complex
+  use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d_transposed, &
+                       fftw_mpi_plan_dft_r2c_3d, fftw_mpi_plan_dft_c2r_3d, &
+                       fftw_mpi_execute_dft_r2c, fftw_mpi_execute_dft_c2r, &
+                       FFTW_MEASURE, FFTW_MPI_TRANSPOSED_OUT, FFTW_MPI_TRANSPOSED_IN, &
+                       fftw_alloc_real, fftw_alloc_complex
   implicit none
 
   !** Ewald params
   real(pr) :: alpha, alpha_by_sqrt_pi, two_alpha_by_sqrt_pi
   integer :: Kf
+  !** The charge grid is real, so the FFTs are real-to-complex and complex-to-real
+  !** (half the work and half the data of complex transforms), and k-space is kept in
+  !** FFTW's transposed layout, which saves one global transpose in each direction.
+  !**   Q_slab(x,y,z)    : real grid, this rank's z-planes local_0_start+1..+local_n0.
+  !**                      x has Kf+2 entries: Kf values and 2 of padding (FFTW r2c layout).
+  !**   Qinv_slab(x,z,y) : its transform, x = 1..Kf/2+1 (the other half follows from
+  !**                      symmetry), all z, this rank's y-planes local_1_start+1..+local_n1.
+  !**   PSI, psi_wgt     : influence function in the layout of Qinv_slab, and the weight
+  !**                      of each x index in sums over the full k-space (1 or 2).
   real(pr), dimension(:,:,:), allocatable :: PSI
+  real(pr), dimension(:), allocatable :: psi_wgt
   type(c_ptr) :: Plan_f, Plan_b, pQ, pQinv
-  integer(c_intptr_t) :: local_n0, local_0_start
-  complex(c_double_complex), pointer :: Q_slab(:,:,:), Qinv_slab(:,:,:)
-  !** Rank-1 views of Q_slab / Qinv_slab for indexed pack and unpack
-  complex(c_double_complex), pointer :: Q_lin(:), Qinv_lin(:)
+  integer(c_intptr_t) :: local_n0, local_0_start, local_n1, local_1_start
+  real(c_double), pointer :: Q_slab(:,:,:)
+  complex(c_double_complex), pointer :: Qinv_slab(:,:,:)
+  !** Rank-1 view of Q_slab for indexed pack and unpack
+  real(c_double), pointer :: Q_lin(:)
 
   !** Grid transfer between bricks and the FFT layout.
   !** Each rank holds a real-valued "brick": the part of the grid its own atoms touch
@@ -34,14 +47,20 @@ submodule(mtk_class) forces
   real(dp), allocatable :: Qbrick(:)   ! brick values, cell (i,j,k) at i+n1*((j-1)+n2*(k-1))
   !** Brick side: cells of this rank's brick that FFT rank s owns are
   !** b_idx(b_off(s)+1:b_off(s+1)) (linear indices into Qbrick); b_buf is the message buffer.
+  !** The messages are single precision: the B-spline weights that fill and read the grid
+  !** are single precision too, so nothing is lost, and the messages are half as long.
   integer, allocatable :: b_off(:), b_idx(:)
-  real(dp), allocatable :: b_buf(:)
+  real(pr), allocatable :: b_buf(:)
   !** FFT side: cells of rank r's brick that this rank owns are
-  !** f_idx(f_off(r)+1:f_off(r+1)) (linear indices into Q_lin / Qinv_lin), in the same order.
+  !** f_idx(f_off(r)+1:f_off(r+1)) (linear indices into Q_lin), in the same order.
   integer, allocatable :: f_off(:), f_idx(:)
-  real(dp), allocatable :: f_buf(:)
+  real(pr), allocatable :: f_buf(:)
   type(MPI_Request), allocatable :: xfer_req(:)
   integer, parameter :: TAG_SPREAD = 201, TAG_FIELD = 202
+
+  !** Pair accelerations of local and ghost atoms (1:nlocal+nghosts), filled by the C
+  !** kernels; see compute_forces_pair
+  real(dp), allocatable :: pair_ax(:), pair_ay(:), pair_az(:)
 
   !** Pair kernels written in C; bodies in forces_avx.c
   interface
@@ -474,22 +493,31 @@ contains
 
     call fftw_mpi_init()
 
-    alloc_local = fftw_mpi_local_size_3d( &
-        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        int(CART_COMM%MPI_VAL,c_int32_t), local_n0, local_0_start)
+    !** FFTW takes the dimensions in C order: z, y, x; the last one is halved
+    alloc_local = fftw_mpi_local_size_3d_transposed( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf/2+1,c_intptr_t), &
+        int(CART_COMM%MPI_VAL,c_int32_t), local_n0, local_0_start, local_n1, local_1_start)
 
-    pQ    = fftw_alloc_complex(alloc_local)
+    pQ    = fftw_alloc_real(2*alloc_local)
     pQinv = fftw_alloc_complex(alloc_local)
-    call c_f_pointer(pQ,    Q_slab,    [Kf, Kf, int(local_n0)])
-    call c_f_pointer(pQinv, Qinv_slab, [Kf, Kf, int(local_n0)])
-    call c_f_pointer(pQ,    Q_lin,    [Kf*Kf*int(local_n0)])
-    call c_f_pointer(pQinv, Qinv_lin, [Kf*Kf*int(local_n0)])
+    call c_f_pointer(pQ,    Q_slab,    [Kf+2, Kf, int(local_n0)])
+    call c_f_pointer(pQinv, Qinv_slab, [Kf/2+1, Kf, int(local_n1)])
+    call c_f_pointer(pQ,    Q_lin,    [(Kf+2)*Kf*int(local_n0)])
 
-    ! PSI only for this rank's z-planes; DC mode (m=0) left as 0
-    allocate(PSI(Kf, Kf, local_n0))
+    !** x index i stands for the wave numbers i-1 and -(i-1), except the first and
+    !** the last (Kf/2), which stand for one each
+    allocate(psi_wgt(Kf/2+1))
+    psi_wgt = 2._pr
+    psi_wgt(1) = 1._pr
+    psi_wgt(Kf/2+1) = 1._pr
+
+    ! PSI only for this rank's planes of k-space; DC mode (m=0) left as 0.
+    ! The expression is symmetric in the three directions, so the transposed layout
+    ! (second index z, third index y) needs no change in it.
+    allocate(PSI(Kf/2+1, Kf, local_n1))
     PSI = 0._pr
-    do kl = 1, int(local_n0)
-      k_global = int(local_0_start) + kl          ! 1-based global k-index
+    do kl = 1, int(local_n1)
+      k_global = int(local_1_start) + kl          ! 1-based global k-index
       iz    = mod(k_global - 1 + Kf/2, Kf) - Kf/2
       theta = TWOPI*real(k_global-1,pr)/real(Kf,pr)
       z(3)  = 4._pr*(2._pr + cos(theta))**2
@@ -497,8 +525,8 @@ contains
         iy    = mod(j-1+Kf/2, Kf) - Kf/2
         theta = TWOPI*real(j-1,pr)/real(Kf,pr)
         z(2)  = 4._pr*(2._pr + cos(theta))**2
-        do i = 1, Kf
-          ix    = mod(i-1+Kf/2, Kf) - Kf/2
+        do i = 1, Kf/2+1
+          ix    = i-1
           theta = TWOPI*real(i-1,pr)/real(Kf,pr)
           z(1)  = 4._pr*(2._pr + cos(theta))**2
           m = ix**2 + iy**2 + iz**2
@@ -527,7 +555,7 @@ contains
     end do
     allocate(Qbrick(product(brick_n)))
 
-    !** Grid box this rank holds for the FFT (z-slabs with FFTW-MPI)
+    !** Grid box this rank holds for the FFT (z-slabs of the real grid with FFTW-MPI)
     fft_box(:,1) = [0, Kf-1]
     fft_box(:,2) = [0, Kf-1]
     fft_box(:,3) = [int(local_0_start), int(local_0_start+local_n0)-1]
@@ -557,19 +585,21 @@ contains
       call brick_box_overlap(brick_lo, brick_n, fft_box_all(:,:,r), n, &
                              bidx=b_idx(b_off(r)+1:b_off(r+1)))
       call brick_box_overlap(brick_lo_all(:,r), brick_n_all(:,r), fft_box, n, &
-                             fidx=f_idx(f_off(r)+1:f_off(r+1)))
+                             fidx=f_idx(f_off(r)+1:f_off(r+1)), fnx=Kf+2)
     end do
     allocate(xfer_req(2*nprocs))
     deallocate(fft_box_all, brick_lo_all, brick_n_all)
 
     !** FFTW_MEASURE: the plans are timed once at start-up. On a Xeon Gold 6132 this
     !** halved the FFT time compared with FFTW_ESTIMATE (no difference on Apple Silicon).
-    Plan_f = fftw_mpi_plan_dft_3d( &
+    !** Measured on a 40^3 grid (2x64-core EPYC, time of one forward + backward pair):
+    !** complex transforms 200 / 265 / 190 us at 8 / 16 / 24 ranks, these 89 / 78 / 70 us.
+    Plan_f = fftw_mpi_plan_dft_r2c_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Q_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), FFTW_FORWARD, FFTW_MEASURE)
-    Plan_b = fftw_mpi_plan_dft_3d( &
+        Q_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_OUT))
+    Plan_b = fftw_mpi_plan_dft_c2r_3d( &
         int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Qinv_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), FFTW_BACKWARD, FFTW_MEASURE)
+        Qinv_slab, Q_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_IN))
 
   end subroutine Initialize_spme4
 
@@ -577,11 +607,13 @@ contains
   !** Cells of the brick (blo, bn) that lie inside the grid box fb, visited in brick order.
   !** n is their number. Optionally returns their linear indices in the brick (bidx) and
   !** in the box (fidx). The brick is periodic: brick cell l maps to grid index
-  !** modulo(blo+l-1, Kf).
-  subroutine brick_box_overlap(blo, bn, fb, n, bidx, fidx)
+  !** modulo(blo+l-1, Kf). fnx is the first dimension of the array that holds the box,
+  !** if it is larger than the extent of the box (padding).
+  subroutine brick_box_overlap(blo, bn, fb, n, bidx, fidx, fnx)
     integer, intent(in)  :: blo(3), bn(3), fb(2,3)
     integer, intent(out) :: n
     integer, intent(out), optional :: bidx(:), fidx(:)
+    integer, intent(in), optional :: fnx
 
     integer :: g(maxval(bn),3), cnt(3), fn(3), d, l, i, j, k, m
     logical :: inside(maxval(bn),3)
@@ -599,6 +631,7 @@ contains
     if (.not. (present(bidx) .or. present(fidx))) return
 
     fn = fb(2,:) - fb(1,:) + 1
+    if (present(fnx)) fn(1) = fnx
     m = 0
     do k = 1, bn(3)
       if (.not. inside(k,3)) cycle
@@ -1070,7 +1103,8 @@ contains
   module subroutine compute_forces_pair(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: mb
+    integer :: mb, ntot
+    logical :: kernels
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, box=>mtk%box, &
       rcutsq=>mtk%rcutsq, ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
@@ -1080,10 +1114,26 @@ contains
       az=0._dp
       ePot=0._dp
 
+      !** The C kernels put the force of a pair on both atoms, also when the second
+      !** one is a ghost (a pair that crosses a rank boundary is listed on one rank
+      !** only, see nlist_create). They work on arrays that cover local and ghost
+      !** slots; ghost_force_reverse then returns the ghost entries to the ranks that
+      !** own the atoms, and the local part is copied to column 5 of the accelerations.
+      kernels=any(PairPotential%pair_style == 'lj') .or. any(PairPotential%pair_style == 'lj/mdf') .or. &
+        any(PairPotential%pair_style == 'buck') .or. any(PairPotential%pair_style == 'buck/mdf') .or. &
+        any(PairPotential%pair_style == 'coul')
+      if(kernels)then
+        if(.not. allocated(pair_ax))allocate(pair_ax(size(rx)), pair_ay(size(rx)), pair_az(size(rx)))
+        ntot=nlocal+mtk%nghosts
+        pair_ax(1:ntot)=0._dp
+        pair_ay(1:ntot)=0._dp
+        pair_az(1:ntot)=0._dp
+      end if
+
       !** lj
       if(any(PairPotential%pair_style == 'lj'))then
         mb = size(nlist%list_lj, 1)
-        call forces_lj_avx(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, ax, ay, az, ePot, &
+        call forces_lj_avx(rx, ry, rz, box, rcutsq, nlist%list_lj, nlist%Total_lj, mb, pair_ax, pair_ay, pair_az, ePot, &
           AtomType, AtomId, nlocal, PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, MassInv, &
           NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
@@ -1092,7 +1142,7 @@ contains
       if(any(PairPotential%pair_style == 'lj/mdf'))then
         mb = size(nlist%list_lj_mdf, 1)
         call forces_lj_mdf_avx(rx, ry, rz, box, rcutsq, &
-          nlist%list_lj_mdf, nlist%Total_lj_mdf, mb, ax, ay, az, ePot, &
+          nlist%list_lj_mdf, nlist%Total_lj_mdf, mb, pair_ax, pair_ay, pair_az, ePot, &
           AtomType, AtomId, nlocal, &
           PairPotential%epsilon, PairPotential%sigmasq, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
@@ -1103,7 +1153,7 @@ contains
       if(any(PairPotential%pair_style == 'buck'))then
         mb = size(nlist%list_buck, 1)
         call forces_buck_avx(rx, ry, rz, box, rcutsq, &
-          nlist%list_buck, nlist%Total_buck, mb, ax, ay, az, ePot, &
+          nlist%list_buck, nlist%Total_buck, mb, pair_ax, pair_ay, pair_az, ePot, &
           AtomType, AtomId, nlocal, &
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
@@ -1113,7 +1163,7 @@ contains
       if(any(PairPotential%pair_style == 'buck/mdf'))then
         mb = size(nlist%list_buck_mdf, 1)
         call forces_buck_mdf_avx(rx, ry, rz, box, rcutsq, &
-          nlist%list_buck_mdf, nlist%Total_buck_mdf, mb, ax, ay, az, ePot, &
+          nlist%list_buck_mdf, nlist%Total_buck_mdf, mb, pair_ax, pair_ay, pair_az, ePot, &
           AtomType, AtomId, nlocal, &
           PairPotential%A, PairPotential%rho, PairPotential%C, PairPotential%q1q2, &
           MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi, &
@@ -1124,11 +1174,20 @@ contains
       if(any(PairPotential%pair_style == 'coul'))then
         mb = size(nlist%list_coul, 1)
         call forces_coul_avx(rx, ry, rz, box, rcutsq, &
-          nlist%list_coul, nlist%Total_coul, mb, ax, ay, az, ePot, &
+          nlist%list_coul, nlist%Total_coul, mb, pair_ax, pair_ay, pair_az, ePot, &
           AtomType, AtomId, nlocal, &
           PairPotential%q1q2, MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
 
+      if(kernels)then
+        call mtk%ghost_force_reverse(pair_ax, pair_ay, pair_az)
+        ax(1:nlocal)=pair_ax(1:nlocal)
+        ay(1:nlocal)=pair_ay(1:nlocal)
+        az(1:nlocal)=pair_az(1:nlocal)
+      end if
+
+      !** sw2 and mw keep the older convention: a pair with a ghost is listed on both
+      !** ranks, each takes the force on its own atom and half the pair energy
       !** sw2
       if(any(PairPotential%pair_style == 'sw2'))call forces_sw2(mtk)
 
@@ -1231,58 +1290,59 @@ contains
     do r = 0, nprocs-1
       if (r == myrank .or. f_off(r+1) == f_off(r)) cycle
       nreq = nreq + 1
-      call MPI_Irecv(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_DOUBLE_PRECISION, r, &
+      call MPI_Irecv(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_REAL, r, &
                      TAG_SPREAD, CART_COMM, xfer_req(nreq), ierr)
     end do
     do m = 1, size(b_idx)
-      b_buf(m) = Qbrick(b_idx(m))
+      b_buf(m) = real(Qbrick(b_idx(m)), pr)
     end do
     do r = 0, nprocs-1
       if (r == myrank .or. b_off(r+1) == b_off(r)) cycle
       nreq = nreq + 1
-      call MPI_Isend(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_DOUBLE_PRECISION, r, &
+      call MPI_Isend(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_REAL, r, &
                      TAG_SPREAD, CART_COMM, xfer_req(nreq), ierr)
     end do
     f_buf(f_off(myrank)+1:f_off(myrank+1)) = b_buf(b_off(myrank)+1:b_off(myrank+1))
     call MPI_Waitall(nreq, xfer_req, MPI_STATUSES_IGNORE, ierr)
 
-    Q_slab = cmplx(0._dp, 0._dp, kind=c_double_complex)
+    Q_slab = 0._dp
     do m = 1, size(f_idx)
       Q_lin(f_idx(m)) = Q_lin(f_idx(m)) + f_buf(m)
     end do
 
-    !** Distributed forward FFT
-    call fftw_mpi_execute_dft(Plan_f, Q_slab, Qinv_slab)
+    !** Distributed forward FFT (real to complex, transposed output)
+    call fftw_mpi_execute_dft_r2c(Plan_f, Q_slab, Qinv_slab)
 
-    !** PSI multiply + k-space energy (fac * PSI * |FFT(Q)|^2)
-    do kl=1,int(local_n0)
+    !** PSI multiply + k-space energy (fac * PSI * |FFT(Q)|^2 over the full k-space;
+    !** psi_wgt accounts for the half that is not stored)
+    do kl=1,int(local_n1)
       do j=1,Kf
 !DIR$ VECTOR ALWAYS
-        do i=1,Kf
-          ePot=ePot+fac*real(PSI(i,j,kl)*conjg(Qinv_slab(i,j,kl))*Qinv_slab(i,j,kl),dp)
+        do i=1,Kf/2+1
+          ePot=ePot+fac*psi_wgt(i)*real(PSI(i,j,kl)*conjg(Qinv_slab(i,j,kl))*Qinv_slab(i,j,kl),dp)
           Qinv_slab(i,j,kl)=PSI(i,j,kl)*Qinv_slab(i,j,kl)
         end do
       end do
     end do
-    !** Distributed backward FFT
-    call fftw_mpi_execute_dft(Plan_b, Qinv_slab, Qinv_slab)
+    !** Distributed backward FFT (complex to real, transposed input); Q_slab now holds
+    !** the convolved grid
+    call fftw_mpi_execute_dft_c2r(Plan_b, Qinv_slab, Q_slab)
 
-    !** FFT layout -> brick: each owner sends every rank the real part of the cells in that
-    !** rank's brick. Non-blocking; overlaps with the self and intramolecular terms below.
+    !** FFT layout -> brick: each owner sends every rank the cells in that rank's brick. Non-blocking; overlaps with the self and intramolecular terms below.
     nreq = 0
     do r = 0, nprocs-1
       if (r == myrank .or. b_off(r+1) == b_off(r)) cycle
       nreq = nreq + 1
-      call MPI_Irecv(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_DOUBLE_PRECISION, r, &
+      call MPI_Irecv(b_buf(b_off(r)+1), b_off(r+1)-b_off(r), MPI_REAL, r, &
                      TAG_FIELD, CART_COMM, xfer_req(nreq), ierr)
     end do
     do m = 1, size(f_idx)
-      f_buf(m) = real(Qinv_lin(f_idx(m)), dp)
+      f_buf(m) = real(Q_lin(f_idx(m)), pr)
     end do
     do r = 0, nprocs-1
       if (r == myrank .or. f_off(r+1) == f_off(r)) cycle
       nreq = nreq + 1
-      call MPI_Isend(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_DOUBLE_PRECISION, r, &
+      call MPI_Isend(f_buf(f_off(r)+1), f_off(r+1)-f_off(r), MPI_REAL, r, &
                      TAG_FIELD, CART_COMM, xfer_req(nreq), ierr)
     end do
     b_buf(b_off(myrank)+1:b_off(myrank+1)) = f_buf(f_off(myrank)+1:f_off(myrank+1))
