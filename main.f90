@@ -21,11 +21,11 @@ program main
   call mpi_comm_rank(MPI_COMM_WORLD, myrank, ierr)
 
   call sys%init('input.json',MPI_COMM_WORLD)
-!!$  !** plain molecular dynamics
-!!$  call sys%run()
-!!$  call sys%write_config()
-!!$  call mpi_finalize(ierr)
-!!$  stop
+  !** plain molecular dynamics
+  call sys%run()
+  call sys%write_config()
+  call mpi_finalize(ierr)
+  stop
 
   allocate(rx(sys%natoms()), ry(sys%natoms()), rz(sys%natoms()))
   nmoves=200
