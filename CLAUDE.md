@@ -38,8 +38,8 @@ Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger 
 
 Benchmark inputs (`benchmark/`), wall time including start-up, median of three runs,
 measured 2026-12-08 at commit ad4ca3a (pair forces by reverse communication, real-to-complex
-SPME FFTs). Plain MD through the library (`sys%init`, `sys%run`); `main.f90` as it stands
-runs hybrid Monte Carlo instead.
+SPME FFTs). Plain MD through the library (`sys%init`, `sys%run`), which is what `main.f90`
+runs at present.
 
 | Ranks | Grid  | Time (s) | Speedup | Efficiency |
 |-------|-------|----------|---------|------------|
@@ -81,7 +81,7 @@ Both defined in `consts.f90`.
 
 | File | Role |
 |------|------|
-| `main.f90` | Driver — uses only the module `md_mtk`; runs the hybrid Monte Carlo loop (plain MD is commented out at present) |
+| `main.f90` | Driver — uses only the module `md_mtk`; runs plain MD (`sys%run`, `sys%write_config`) and stops; the hybrid Monte Carlo loop follows the `stop` and is not reached at present |
 | `md_mtk.f90` | Module `md_mtk`: the library's public interface (`md_system`), with its implementation in a submodule in the same file |
 | `mtk_class.f90` | Top-level module: defines `mtk_object`, `neighbor_list`, `mtk_snapshot`; all procedure interfaces live here |
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
@@ -142,6 +142,7 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - Name clash to know (gfortran with Open MPI): a submodule must not import again from `mpi_f08` a name its parent module already imported, and Open MPI's `mpi_f08` also exports `iso_c_binding` names. Hence the `only:` lists in `mtk_class.f90`, `forces.f90` and `md_mtk.f90`.
 
 ### Hybrid Monte Carlo and snapshots (`main.f90`, `snapshot_class.f90`)
+- `main.f90` runs plain MD and stops before this loop at present; comment out the plain-MD block (the lines from `call sys%run()` to `stop`) to run it.
 - Loop in `main.f90` (through the `md_mtk` wrappers): `get_energy`, `nve_run(nsteps)`, `get_energy`, Metropolis test on the change in total energy (rank 0, result broadcast), then `save_snapshot` (accepted) or `restore_snapshot` (rejected), then new velocities. The velocities are neither rescaled nor stripped of their net momentum: the test needs Maxwell-Boltzmann momenta.
 - `mtk_snapshot` holds, for each rank's local atoms: IDs, positions, the six acceleration columns (`real64`, as in `mtk_object`), `ePot`, and the neighbor-list displacement counters `nlist%dx/dy/dz`. Velocities are not saved.
 - `restore_snapshot` does not migrate (the saved accelerations must stay aligned with the atoms) and does not recompute forces. It rebuilds ghosts, index maps, the rigid list and the neighbor lists, then puts the saved displacement counters back, because `nlist%create` zeroes them while the atoms have already moved since they were last inside their owner's sub-domain.
@@ -185,6 +186,8 @@ All kernels share the same loop structure:
 - **x86 AVX-512**: 16-wide AVX-512 inner loop → SSE 4-wide tail → scalar tail
 - **aarch64 (Apple Silicon)**: native NEON 4-wide inner loop (`<arm_neon.h>`, FMA) → scalar tail; uses `fast_exp_neon` / `fast_erfc_neon` instead of `sse2neon.h`
 - **x86 non-AVX-512**: SSE 4-wide → scalar tail
+
+Accuracy of the vector loops (reciprocal estimates in the square root and in `erfc`, measured on NEON, to be tested on x86): see `PAIR_KERNEL_ACCURACY_NOTES.md`. The step-0 agreement with the scalar code is partly a cancellation of two errors; do not fix one of them alone.
 
 Outer loop over local atoms; inner loop over neighbors. Every pair, local–local or local–ghost, gets its full energy and Newton's 3rd law on both atoms. Kernels accumulate into Fortran-zeroed arrays — they do not reset them on entry.
 
