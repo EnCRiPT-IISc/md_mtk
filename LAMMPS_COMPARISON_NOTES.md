@@ -215,7 +215,7 @@ make -j 14 && sudo make install        # do not set CFLAGS
 
 ## Files from this investigation
 
-- `FastMD/` (untracked): the three papers on atom reordering and cluster pair lists.
+- The three papers on atom reordering and cluster pair lists were kept in an untracked `FastMD/` folder, removed on 2026-12-09: Comput. Phys. Commun. article S0010465513001975; Eastman, J. Comput. Chem. 2009, "Efficient nonbonded interactions for molecular dynamics on a graphics processing unit"; J. Chem. Phys. 126, 121102 (2007).
 
 The Linux result logs, the timer patches, the CPU description (`lscpu.info`) and the
 source package sent to the Linux machine were deleted on 2026-12-03; their figures are in

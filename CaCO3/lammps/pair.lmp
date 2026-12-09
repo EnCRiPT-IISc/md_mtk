@@ -1,0 +1,48 @@
+##### Pair Style Definition #####
+pair_style hybrid/overlay coul/long 9.0 lj/cut 9.0 lj/mdf 8.0 9.0 buck/mdf 8.0 9.0
+pair_modify tail yes
+kspace_style pppm 1.0e-5
+
+##### Atom Type Definitions #####
+variable   Ca   equal   1
+variable   O    equal   2
+variable   C    equal   3
+variable   Ow   equal   4
+variable   Hw   equal   5
+
+##### Atomic Masses #####
+mass   ${Ca}   40.078
+mass   ${O}    15.999
+mass   ${C}    12.011
+mass   ${Ow}   15.999
+mass   ${Hw}   1.008
+
+##### Atomic Charges #####
+set type ${Ca} charge   2.0000000
+set type ${O}  charge   -1.141095
+set type ${C}  charge   1.4232850
+set type ${Ow} charge   -0.820000
+set type ${Hw} charge   0.4100000
+
+##### Non-Bonded Interactions #####
+pair_coeff    *    *      coul/long
+
+pair_coeff    ${Ca}   ${O}      buck/mdf     201576.97855      0.24496        0.00           # Ca O
+pair_coeff    ${O}    ${O}      buck/mdf     1730279.032965    0.198913       645.6869       # O O
+pair_coeff    ${O}    ${Ow}     buck/mdf     289048.922426     0.202          0.00           # O Ow
+pair_coeff    ${O}    ${Hw}     buck/mdf     7840.519          0.217          0.0            # O Hw
+pair_coeff    ${Ca}   ${Ow}     lj/mdf       0.0219073         3.25                          # Ca Ow
+pair_coeff    ${C}    ${Ow}     buck/mdf     289048.922426     0.28           0.00           # C Ow
+pair_coeff    ${Ow}   ${Ow}     lj/cut       0.155425          3.165492                      # Ow Ow
+
+##### Bonded Interactions  #####
+bond_style harmonic
+bond_coeff   1   470.9924     1.304200    # C-O
+bond_coeff   2   529.5810     1.012000    # Ow-Hw
+
+angle_style harmonic
+angle_coeff   1   152.588     120.000000  # O-C-O
+angle_coeff   2   37.9460     113.240000  # Hw-Ow-Hw
+
+improper_style distance
+improper_coeff   1   314.6998    8301.6    # C-O-O-O

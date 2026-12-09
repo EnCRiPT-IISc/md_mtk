@@ -1,0 +1,35 @@
+# created by fftool
+
+units real
+boundary p p p
+
+atom_style full
+
+special_bonds lj/coul 0.0 0.0 0.0
+
+read_data data.lmp
+
+include pair.lmp
+
+neighbor 2.0 bin
+neigh_modify delay 0 every 1 check yes
+
+group CaCO3 type ${Ca} ${O} ${C}
+group Water type ${Ow} ${Hw}
+
+variable TK equal 298.15
+
+timestep 0.5
+
+run_style respa 2 4 bond 1 hybrid 2 2 2 2 
+
+velocity all create ${TK} 12345
+
+thermo 500
+thermo_style custom step etotal ke pe evdwl ecoul elong temp press econserve density
+
+fix NVE Water nve
+
+run 2000
+
+write_data data.eq.lmp nocoeff

@@ -21,6 +21,16 @@ test on an x86 machine.
   Newton step at all. By the instruction specifications it is less accurate than the NEON one.
   Not measured.
 
+## Note on inputs
+
+The whole-system numbers below were measured with the inputs of the `benchmark/` folder,
+which was removed on 2026-12-09. It held the configuration of `CaCO3/` with Ca–O and O–O as
+plain `buck` (now `buck/mdf`) and oxygen masses of 15.099 (now 15.999). With the `CaCO3/`
+inputs all energies are higher by about 0.265 kcal/mol (0.038 from the taper, the rest
+kinetic energy from the masses), and the differences between builds are the same: original
+−21524.7406, scalar −21524.7251, both reciprocal fixes −21524.6761. The x86 test plan at the
+end uses the `CaCO3/` inputs.
+
 ## Where the approximations are
 
 | Path | Reciprocal square root | Reciprocal inside `erfc` |
@@ -68,13 +78,16 @@ loop and 0.0009 with the two fixes.
 In the taper region (8–9 Å) the original loop already agrees with the reference to 5–6
 digits, and energy and force are exactly zero beyond 9 Å.
 
-### Whole system: step-0 potential energy
+### Whole system: step-0 total energy
 
-Benchmark system (`benchmark/`, 6050 atoms), 1 rank, last column of the first line of `sim.log`.
+Inputs of the former `benchmark/` folder (6050 atoms; see the note on inputs above), 1 rank,
+last column of the first line of `sim.log`. That column is the total energy, kinetic part
+included; the kinetic energy is the same in all builds, so the differences are differences
+of the pair energy.
 "Scalar" is a build with the vector loops switched off, so every pair goes through
 `sqrtf`, `erfcf` and `expf`.
 
-| Build | ePot (kcal/mol) | Difference from scalar |
+| Build | Total energy (kcal/mol) | Difference from scalar |
 |---|---|---|
 | Scalar | −21524.9901 | 0 |
 | Original | −21525.0063 | −0.016 |
@@ -86,7 +99,7 @@ Benchmark system (`benchmark/`, 6050 atoms), 1 rank, last column of the first li
 
 Contribution of each approximation to the total, from the differences above:
 
-| Approximation | Shift of ePot (kcal/mol) |
+| Approximation | Shift of the energy (kcal/mol) |
 |---|---|
 | Square root, 1 Newton step | −0.187 |
 | `erfc` reciprocal, 1 Newton step | +0.122 |
@@ -100,7 +113,7 @@ individual errors. The +0.045 from the `erfc` formula cannot be removed without 
 
 ### Cost
 
-Benchmark inputs, 2000 steps, plain MD, wall time including start-up, binaries run
+Former `benchmark/` inputs, 2000 steps, plain MD, wall time including start-up, binaries run
 alternately, median.
 
 | Build | 1 rank (s) | 4 ranks (s) |
@@ -140,8 +153,8 @@ existing `1/120`.
 
 Apply the square-root and the `erfc`-reciprocal steps together, never one alone. Forces are
 then accurate to a few 1e-6 for all pair types, at about 4.5% on one rank. The extra `exp`
-terms are not worth their cost. `benchmark/sim.log` and the tolerance note in `CLAUDE.md`
-would need updating (the energy moves by about +0.065 kcal/mol).
+terms are not worth their cost. The reference energies in `CLAUDE.md` would need updating
+(the energy moves by about +0.065 kcal/mol).
 
 Status: reverted, pending the x86 test below, so that both machines are changed together.
 
@@ -161,15 +174,15 @@ sed -e 's/for (; k <= tot - 16; k += 16) {/for (; 0; ) {/' \
     -e 's/for (; k <= tot - 4; k += 4) {/for (; 0; ) {/' forces_avx.c > forces_scalar.c
 ```
 
-Run the benchmark inputs with `"Number of timesteps": 0` on 1 rank and read the last column
-of the first line of `sim.log`. It should be close to −21524.990 (the scalar value above; the
-libm functions differ slightly between machines).
+Run the `CaCO3/` inputs with `"Number of timesteps": 0` on 1 rank and read the last column
+of the first line of `sim.log`. It should be close to −21524.7251 (the NEON machine's scalar
+value for these inputs; the libm functions differ slightly between machines).
 
 ### 2. Original x86 build
 
-Same run with the unmodified file. On NEON the difference from scalar was −0.016. If the x86
-value is close to `benchmark/sim.log` (−21525.0036), that agreement may again be a
-cancellation; step 3 tells.
+Same run with the unmodified file. On NEON this gives −21524.7406, which is −0.016 from
+scalar. If the x86 value is as close as that, the agreement may again be a cancellation;
+step 3 tells.
 
 ### 3. Newton step in the `erfc` reciprocal
 
@@ -192,12 +205,12 @@ t = _mm_mul_ps(t, _mm_sub_ps(_mm_set1_ps(2.f), _mm_mul_ps(d, t)));
 (A true division, `_mm512_div_ps` / `_mm_div_ps`, is the alternative.)
 
 Expected if the reasoning holds: the step-0 energy lands near scalar + 0.045 to + 0.05, as the
-NEON build with both fixes does, because what is left is the `erfc` formula and the `exp`
+NEON build with both fixes does (−21524.6761 for the `CaCO3/` inputs), because what is left is the `erfc` formula and the `exp`
 polynomial, which are identical on all paths.
 
 ### 4. Cost
 
-Time the benchmark (2000 steps) with and without the change, several runs each, binaries
+Time the `CaCO3/` inputs (2000 steps) with and without the change, several runs each, binaries
 alternated.
 
 ### 5. Single-pair test (optional)

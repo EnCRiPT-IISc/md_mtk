@@ -21,22 +21,34 @@ External dependencies: FFTW3 with MPI support, jsonfortran.
 Input files read at startup: `input.json`, `config.json`, `forcefield.json`.
 Output written to `sim.log` (appended, not overwritten — delete before a fresh run).
 
-## Verification
+## Verification and benchmark systems
 
-The reference benchmark in `benchmark/sim.log` was produced with **4 MPI processes**, 2000 steps, using the input files in `benchmark/`. To reproduce:
+Three example systems, each with the MD-MTK inputs (`input.json`, `config.json`, `forcefield.json`) and a `lammps/` folder with the matching LAMMPS input and data file:
+
+| Folder | System |
+|--------|--------|
+| `CaCO3/` | CaCO3 in SPC/Fw water, 6050 atoms; `buck/mdf`, `lj/mdf` and `lj` pairs, RESPA |
+| `SPC_Fw/` | 2000 flexible SPC/Fw waters, RESPA |
+| `SPC_E/` | 2000 rigid SPC/E waters (SETTLE in MD-MTK, `fix shake` in LAMMPS) |
+
+To run one:
 
 ```bash
-cp benchmark/input.json benchmark/config.json benchmark/forcefield.json .
+cp CaCO3/input.json CaCO3/config.json CaCO3/forcefield.json .
 rm -f sim.log
 mpirun -n 4 ./simulate
-diff sim.log benchmark/sim.log
 ```
 
-Step-0 total energy should match within ~0.02 kcal/mol. The tolerance is larger than machine epsilon because the C pair kernels use `fast_exp_ps_512` (~4 ULP) for the Buckingham `exp(-r/rho)` and Ewald terms, which accumulates to ~0.017 kcal/mol across all pairs. Trajectory divergence after step 0 is expected (Lyapunov chaos) — check energy conservation, not trajectory identity.
+There is no stored reference log. Checks:
+- `CaCO3/`, first line of `sim.log` (total energy, last column), Apple M-series, commit a15a7d1: −21524.7406 on 1 rank. Other rank counts should agree within about 0.005 kcal/mol (rank counts differed by up to 0.002 on the earlier `benchmark/` inputs; this was not re-measured here). `CaCO3/input.json` runs 2000 steps, as the LAMMPS input does.
+- The vector pair kernels differ from the scalar code by about 0.016 kcal/mol in this number (scalar: −21524.7251). That agreement is partly a cancellation of errors; see `PAIR_KERNEL_ACCURACY_NOTES.md`.
+- Trajectories diverge after the first steps (Lyapunov chaos) — check energy conservation, not trajectory identity.
+
+The earlier `benchmark/` folder (removed 2026-12-09) held the same configuration as `CaCO3/` with two differences in `forcefield.json`: Ca–O and O–O were plain `buck`, and the oxygen masses were 15.099 (a typo). Numbers quoted for "the benchmark" in this file and in the notes files (step-0 energy −21525.0036 at 4 ranks) refer to those inputs; `benchmark/forcefield.json` and `benchmark/sim.log` are in the git history before that date.
 
 ## MPI scaling (Apple M-series, shared memory, 2000 steps, 6050 atoms)
 
-Benchmark inputs (`benchmark/`), wall time including start-up, median of three runs,
+Inputs of the former `benchmark/` folder (see above), wall time including start-up, median of three runs,
 measured 2026-12-08 at commit ad4ca3a (pair forces by reverse communication, real-to-complex
 SPME FFTs). Plain MD through the library (`sys%init`, `sys%run`), which is what `main.f90`
 runs at present.
@@ -208,7 +220,9 @@ For bonds/angles spanning MPI boundaries, energy is divided by the number of loc
 ## sim.log column layout
 
 ```
-step  KE_trans  KE_rot  0  0  ePot_elec  ePot_bond  ePot_angle  ePot_total
+step  bond  angle  dihedral  improper  pair  SPME  kinetic  total
 ```
+
+The first six are the potential energies of the six force classes (`ePot(1:6)`, same order as the RESPA levels); `pair` includes the real-space Ewald term and `SPME` the reciprocal-space term with the self and intramolecular corrections. `total` is their sum plus the kinetic energy.
 
 Units: kcal/mol throughout.
