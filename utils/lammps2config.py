@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Convert a LAMMPS simulation set-up into the MD-MTK files config.json and forcefield.json.
+
+usage: lammps2config.py <LAMMPS input file> <config.json>
+
+The LAMMPS input file (the script given to LAMMPS, e.g. in.lmp) must contain a read_data
+command; the data file it names is looked up relative to the input file. Two files are
+written: the configuration under the name given as second argument, and forcefield.json
+in the same folder.
+
+Conditions: units real or metal (energies in metal units are converted to kcal/mol),
+boundary p p p, a cubic orthogonal box.
+
+Read from the input file (files named by "include" are read too, and simple variables
+such as "variable Ow equal 4" are substituted):
+  atom_style, mass, set type N charge q
+  pair_style, pair_coeff, pair_modify mix
+  bond_style, bond_coeff, angle_style, angle_coeff, dihedral_style, dihedral_coeff,
+  improper_style, improper_coeff
+  fix shake / fix rattle            rigid three-site water
+Read from the data file: box, Masses, Atoms, Bonds, Angles, Dihedrals, Impropers and the
+coefficient sections. As in LAMMPS, a command that comes after read_data replaces what
+the data file gave.
+
+config.json
+  "Box length", "Positions" (type, x, y, z in the order of the LAMMPS atom IDs; IDs that
+  are not 1..N are renumbered), "Bonds", "Angles", "Dihedrals", "Impropers" (type followed
+  by the atoms, in the LAMMPS order) and "Rigid waters" (template, O, H1, H2).
+
+forcefield.json
+  "Atom type"       name, mass and charge of each LAMMPS atom type, in that order. MD-MTK
+                    has one charge per type, so all atoms of a type must carry the same.
+                    The name of every type is asked for on standard input. Where the
+                    LAMMPS files suggest one (a comment in the Masses section, a variable
+                    used as type number such as ${Ow}, "dump_modify ... element") it is
+                    offered in brackets and an empty answer accepts it.
+  "Pair potential"  one entry for every pair of types:
+                      lj/cut, lj/cut/coul/long   -> lj        (epsilon, sigma)
+                      lj/mdf                     -> lj/mdf
+                      buck, buck/coul/long       -> buck      (A, rho, C)
+                      buck/mdf                   -> buck/mdf
+                      no short-range term, or one with zero strength -> coul
+                    hybrid and hybrid/overlay are understood. MD-MTK always adds the
+                    Ewald real-space term from the charges.
+  "Bond potential"      harmonic
+  "Angle potential"     harmonic, cosine/squared
+  "Dihedral potential"  opls
+  "Improper potential"  distance, cvff with n = 2 (as cvff_2)
+  "Rigid water"     from fix shake or fix rattle: a water molecule is an angle of a
+                    constrained type whose two bonds are of a constrained type. Its bonds
+                    and angle leave "Bonds" and "Angles"; bond and angle types that are
+                    left without terms are dropped and the others renumbered.
+
+Not written: input.json. The cutoffs found in pair_style are printed for it.
+"""
+import argparse
+import math
+import os
+import re
+import sys
+
+EV_TO_KCAL = 23.060548          # 1 eV in kcal/mol, for units metal
+
+# column of the atom type and of x in an Atoms line (0-based), and of the charge if any
+ATOM_STYLES = {
+    "full":      {"type": 2, "x": 4, "q": 3},
+    "charge":    {"type": 1, "x": 3, "q": 2},
+    "molecular": {"type": 2, "x": 3, "q": None},
+    "bond":      {"type": 2, "x": 3, "q": None},
+    "angle":     {"type": 2, "x": 3, "q": None},
+    "atomic":    {"type": 1, "x": 2, "q": None},
+}
+
+# section of the data file -> (key in config.json, number of atoms in one term)
+BONDED = {"Bonds": ("Bonds", 2), "Angles": ("Angles", 3),
+          "Dihedrals": ("Dihedrals", 4), "Impropers": ("Impropers", 4)}
+
+SECTIONS = {"Masses", "Atoms", "Velocities", "Bonds", "Angles", "Dihedrals", "Impropers",
+            "Pair Coeffs", "PairIJ Coeffs", "Bond Coeffs", "Angle Coeffs", "Dihedral Coeffs",
+            "Improper Coeffs", "BondBond Coeffs", "BondAngle Coeffs", "MiddleBondTorsion Coeffs",
+            "EndBondTorsion Coeffs", "AngleTorsion Coeffs", "AngleAngleTorsion Coeffs",
+            "BondBond13 Coeffs", "AngleAngle Coeffs", "Atom Type Labels", "Bond Type Labels",
+            "Angle Type Labels", "Dihedral Type Labels", "Improper Type Labels"}
+
+# LAMMPS pair (sub-)style -> (MD-MTK style, parameter names, has the Coulomb term itself)
+PAIR_STYLES = {
+    "lj/cut":           ("lj", ("epsilon", "sigma"), False),
+    "lj/cut/coul/long": ("lj", ("epsilon", "sigma"), True),
+    "lj/mdf":           ("lj/mdf", ("epsilon", "sigma"), False),
+    "buck":             ("buck", ("A", "rho", "C"), False),
+    "buck/coul/long":   ("buck", ("A", "rho", "C"), True),
+    "buck/mdf":         ("buck/mdf", ("A", "rho", "C"), False),
+    "coul/long":        (None, (), True),
+}
+# parameters that are energies (times a power of length) and scale with the energy unit
+ENERGY_PARAMETERS = {"epsilon", "A", "C", "k", "K", "K1", "K2", "K3", "K4"}
+
+# bonded styles: LAMMPS style -> (MD-MTK style, names of the LAMMPS coefficients in order)
+BOND_STYLES = {"harmonic": ("harmonic", ("k", "r0"))}
+ANGLE_STYLES = {"harmonic": ("harmonic", ("k", "theta0")),
+                "cosine/squared": ("cosine/squared", ("k", "theta0"))}
+DIHEDRAL_STYLES = {"opls": ("opls", ("K1", "K2", "K3", "K4"))}
+IMPROPER_STYLES = {"distance": ("distance", ("K2", "K4")),
+                   "cvff": ("cvff_2", ("K", "d", "n"))}
+BONDED_KINDS = {
+    "bond":     {"styles": BOND_STYLES, "section": "Bond Coeffs", "key": "Bond potential", "tag": "bond_style"},
+    "angle":    {"styles": ANGLE_STYLES, "section": "Angle Coeffs", "key": "Angle potential", "tag": "angle_style"},
+    "dihedral": {"styles": DIHEDRAL_STYLES, "section": "Dihedral Coeffs", "key": "Dihedral potential",
+                 "tag": "dihedral_style"},
+    "improper": {"styles": IMPROPER_STYLES, "section": "Improper Coeffs", "key": "Improper potential",
+                 "tag": "improper_style"},
+}
+
+def stop(message):
+    sys.exit(f"lammps2config: {message}")
+
+
+# ── reading the two LAMMPS files ───────────────────────────────────────────────────────
+def read_input(path, seen=None):
+    """Commands of a LAMMPS input file as (words, comment), with included files in place."""
+    seen = seen or set()
+    real = os.path.realpath(path)
+    if real in seen:
+        stop(f"{path} includes itself")
+    seen.add(real)
+    try:
+        f = open(path)
+    except OSError as err:
+        stop(f"cannot read {path}: {err.strerror}")
+    commands, pending = [], ""
+    with f:
+        for raw in f:
+            text, _, comment = raw.partition("#")
+            text = (pending + text).strip()
+            pending = ""
+            if text.endswith("&"):              # continuation line
+                pending = text[:-1] + " "
+                continue
+            words = text.split()
+            if not words:
+                continue
+            if words[0] == "include" and len(words) > 1:
+                commands += read_input(os.path.join(os.path.dirname(path), words[1]), seen)
+            else:
+                commands.append((words, comment.strip()))
+    return commands
+
+
+def read_data(path):
+    """Return the header lines and {section: (comment after its name, [(text, comment)])}."""
+    header, sections = [], {}
+    current = None
+    try:
+        f = open(path)
+    except OSError as err:
+        stop(f"cannot read the data file {path}: {err.strerror}")
+    with f:
+        next(f, None)                       # the first line is a title
+        for raw in f:
+            text, _, comment = raw.partition("#")
+            text = text.strip()
+            if not text:
+                continue
+            if text in SECTIONS:
+                current = text
+                sections[current] = (comment.strip(), [])
+            elif current is None:
+                header.append(text)
+            else:
+                sections[current][1].append((text, comment.strip()))
+    return header, sections
+
+
+def box_length(header):
+    bounds = {}
+    for line in header:
+        words = line.split()
+        if line.endswith("xy xz yz"):
+            if any(float(w) != 0.0 for w in words[:3]):
+                stop("the box is triclinic; MD-MTK needs a cubic box")
+        elif len(words) == 4 and words[2].endswith("lo") and words[3].endswith("hi"):
+            bounds[words[2][0]] = float(words[1]) - float(words[0])
+    if sorted(bounds) != ["x", "y", "z"]:
+        stop("box bounds (xlo xhi, ylo yhi, zlo zhi) not found in the data file")
+    lengths = [bounds[d] for d in "xyz"]
+    if max(lengths) - min(lengths) > 1.0e-6 * max(lengths):
+        stop(f"the box is not cubic ({lengths[0]:.6f} x {lengths[1]:.6f} x {lengths[2]:.6f}); "
+             "MD-MTK needs a cubic box")
+    return lengths[0]
+
+
+def header_count(header, what):
+    for line in header:
+        words = line.split()
+        if len(words) >= 2 and " ".join(words[1:]) == what:
+            return int(words[0])
+    return 0
+
+
+def integer(word, what):
+    try:
+        return int(word)
+    except ValueError:
+        stop(f"{what} '{word}' is not a number (type labels are not supported)")
+
+
+def number(word, what):
+    try:
+        return float(word)
+    except ValueError:
+        stop(f"{what}: '{word}' is not a number")
+
+
+def type_range(word, ntypes, what):
+    """Types named by N, *, N*, *N or M*N."""
+    if "*" in word:
+        lo, _, hi = word.partition("*")
+        lo = integer(lo, what) if lo else 1
+        hi = integer(hi, what) if hi else ntypes
+    else:
+        lo = hi = integer(word, what)
+    if lo < 1 or hi > ntypes:
+        stop(f"{what} '{word}' is outside 1..{ntypes}")
+    return range(lo, hi + 1)
+
+
+# ── the conversion ─────────────────────────────────────────────────────────────────────
+class Converter:
+    def __init__(self, input_file):
+        self.input_file = input_file
+        self.notes = []
+        self.variables = {}
+        self.units = "lj"
+        self.atom_style = "atomic"
+        self.data_file = None
+        self.ntypes = 0
+        self.atoms = {}                   # LAMMPS ID -> [type, x, y, z, charge]
+        self.terms = {}                   # "Bonds" ... -> [[type, atoms...]]
+        self.masses = {}
+        self.charges = {}                 # per type, from "set type"
+        self.names = [{}, {}, {}]         # candidates per type: Masses comment, variable, element list
+        self.pair_style = []              # [(sub-style, [arguments])]
+        self.pair_hybrid = None           # None, "hybrid" or "hybrid/overlay"
+        self.pair_mix = "geometric"
+        self.pair_short = {}              # (i, j) -> (LAMMPS style, [coefficients])
+        self.pair_coulomb = set()         # pairs with a Coulomb term
+        self.bonded_style = {kind: None for kind in BONDED_KINDS}
+        self.bonded_coeff = {kind: {} for kind in BONDED_KINDS}   # type -> (LAMMPS style, [coefficients])
+        self.shake = None                 # (bond types, angle types)
+
+    def note(self, text):
+        if text not in self.notes:
+            self.notes.append(text)
+
+    # variables ------------------------------------------------------------------------
+    def substitute(self, word):
+        def value(match):
+            name = match.group(1) or match.group(2)
+            if name not in self.variables:
+                stop(f"variable '{name}' is used in '{word}' but not defined by a simple 'variable' command")
+            return self.variables[name]
+        return re.sub(r"\$\{(\w+)\}|\$(\w)", value, word)
+
+    def type_name_hint(self, raw_word, types):
+        """A type given as ${Name}: remember the variable name for that type."""
+        match = re.fullmatch(r"\$\{(\w+)\}|\$(\w)", raw_word)
+        if match and len(types) == 1:
+            self.names[1].setdefault(types[0], match.group(1) or match.group(2))
+
+    # the input file -------------------------------------------------------------------
+    def run(self):
+        commands = read_input(self.input_file)
+        if not any(raw[0] == "read_data" and len(raw) > 1 for raw, _ in commands):
+            stop(f"no read_data command in {self.input_file}; it is needed to find the data file")
+        for raw, comment in commands:
+            command = raw[0]
+            if command == "variable":
+                if len(raw) >= 4 and raw[2] in ("equal", "index", "string"):
+                    self.variables[raw[1]] = " ".join(self.substitute(w) for w in raw[3:]).strip("\"'")
+                continue
+            words = [self.substitute(w) for w in raw]
+            rest = words[1:]
+            handler = getattr(self, "cmd_" + command, None)
+            if handler:
+                handler(rest, raw[1:], comment)
+
+    def cmd_units(self, rest, raw, comment):
+        self.units = rest[0]
+        if self.units not in ("real", "metal"):
+            stop(f"units {self.units}: only real and metal are supported")
+
+    def cmd_boundary(self, rest, raw, comment):
+        if rest[:3] != ["p", "p", "p"]:
+            stop(f"boundary {' '.join(rest)}: MD-MTK is periodic in all three directions")
+
+    def cmd_atom_style(self, rest, raw, comment):
+        self.atom_style = rest[0]
+        if self.atom_style not in ATOM_STYLES:
+            stop(f"atom style '{self.atom_style}' is not supported "
+                 f"(supported: {', '.join(sorted(ATOM_STYLES))})")
+
+    def cmd_special_bonds(self, rest, raw, comment):
+        values = [w for w in rest if re.fullmatch(r"[-+0-9.eE]+", w)]
+        if any(float(v) != 0.0 for v in values) or any(w in rest for w in ("amber", "charmm", "dreiding")):
+            self.note(f"WARNING: special_bonds {' '.join(rest)}: MD-MTK leaves out 1-2, 1-3 and 1-4 pairs "
+                      "completely (all factors zero)")
+
+    def cmd_read_data(self, rest, raw, comment):
+        if self.data_file is not None:
+            stop("more than one read_data command")
+        if self.units == "lj":
+            stop("the units command is missing before read_data (LAMMPS would use units lj)")
+        self.data_file = os.path.join(os.path.dirname(self.input_file), rest[0])
+        header, sections = read_data(self.data_file)
+        self.box = box_length(header)
+        self.ntypes = header_count(header, "atom types")
+        self.ntypes_bonded = {kind: header_count(header, f"{kind} types") for kind in BONDED_KINDS}
+
+        if "Atoms" not in sections:
+            stop(f"no Atoms section in {self.data_file}")
+        hint, lines = sections["Atoms"]
+        if hint and hint.split()[0] != self.atom_style:
+            self.note(f"WARNING: the input file says atom_style {self.atom_style}, the data file "
+                      f"'Atoms # {hint.split()[0]}'; {self.atom_style} was used")
+        col = ATOM_STYLES[self.atom_style]
+        for text, _ in lines:
+            w = text.split()
+            if len(w) < col["x"] + 3:
+                stop(f"Atoms line too short for atom style '{self.atom_style}': {text}")
+            aid = integer(w[0], "atom ID")
+            if aid in self.atoms:
+                stop(f"atom ID {aid} appears twice")
+            q = float(w[col["q"]]) if col["q"] is not None else 0.0
+            self.atoms[aid] = [integer(w[col["type"]], "atom type"),
+                               float(w[col["x"]]), float(w[col["x"] + 1]), float(w[col["x"] + 2]), q]
+
+        for section, (key, n) in BONDED.items():
+            rows = []
+            for text, _ in sections.get(section, ("", []))[1]:
+                w = text.split()
+                if len(w) < n + 2:
+                    stop(f"{section} line too short: {text}")
+                term = [integer(w[1], f"{section} type")]
+                for word in w[2:2 + n]:
+                    aid = integer(word, "atom ID")
+                    if aid not in self.atoms:
+                        stop(f"{section}: atom {aid} is not in the Atoms section")
+                    term.append(aid)
+                rows.append(term)
+            self.terms[key] = rows
+
+        for text, comment in sections.get("Masses", ("", []))[1]:
+            w = text.split()
+            t = integer(w[0], "atom type")
+            self.masses[t] = number(w[1], "mass")
+            if comment:
+                self.names[0][t] = comment.split()[0]
+
+        # coefficients given in the data file
+        for text, _ in sections.get("Pair Coeffs", ("", []))[1]:
+            w = text.split()
+            self.set_pair(w[0], w[0], w[1:])
+        for text, _ in sections.get("PairIJ Coeffs", ("", []))[1]:
+            w = text.split()
+            self.set_pair(w[0], w[1], w[2:])
+        for kind, info in BONDED_KINDS.items():
+            hint, lines = sections.get(info["section"], ("", []))
+            if lines and self.bonded_style[kind] is None and hint:
+                self.bonded_style[kind] = hint.split()[0]
+            for text, _ in lines:
+                w = text.split()
+                self.set_bonded(kind, w[0], w[1:])
+
+    def cmd_mass(self, rest, raw, comment):
+        types = list(type_range(rest[0], self.ntypes, "atom type in mass"))
+        self.type_name_hint(raw[0], types)
+        for t in types:
+            self.masses[t] = number(rest[1], "mass")
+
+    def cmd_set(self, rest, raw, comment):
+        if "charge" not in rest:
+            return
+        if rest[0] != "type" or rest[2] != "charge":
+            self.note(f"WARNING: 'set {' '.join(rest)}' was ignored; only 'set type N charge q' is understood")
+            return
+        types = list(type_range(rest[1], self.ntypes, "atom type in set"))
+        self.type_name_hint(raw[1], types)
+        for t in types:
+            self.charges[t] = number(rest[3], "charge")
+
+    def cmd_dump_modify(self, rest, raw, comment):
+        if "element" in rest:
+            first = rest.index("element") + 1
+            for t, name in enumerate(rest[first:first + self.ntypes], start=1):
+                if re.fullmatch(r"[A-Za-z]\w*", name):
+                    self.names[2][t] = name
+
+    # pair interactions ----------------------------------------------------------------
+    def cmd_pair_style(self, rest, raw, comment):
+        self.pair_hybrid = rest[0] if rest[0] in ("hybrid", "hybrid/overlay") else None
+        words = rest[1:] if self.pair_hybrid else rest
+        self.pair_style = []
+        for w in words:
+            if re.fullmatch(r"[-+]?[0-9.]+([eE][-+]?[0-9]+)?", w):
+                if not self.pair_style:
+                    stop(f"pair_style {' '.join(rest)}: a style name is expected first")
+                self.pair_style[-1][1].append(float(w))
+            else:
+                if w not in PAIR_STYLES:
+                    stop(f"pair style '{w}' is not supported (supported: {', '.join(sorted(PAIR_STYLES))})")
+                self.pair_style.append((w, []))
+        self.pair_short, self.pair_coulomb = {}, set()
+
+    def cmd_pair_modify(self, rest, raw, comment):
+        for key, value in zip(rest, rest[1:]):
+            if key == "mix":
+                if value not in ("geometric", "arithmetic"):
+                    stop(f"pair_modify mix {value} is not supported")
+                self.pair_mix = value
+            elif key == "tail" and value == "yes":
+                self.note("NOTE: pair_modify tail yes: MD-MTK has no long-range correction for the "
+                          "dispersion energy; use 'tail no' in LAMMPS when comparing energies")
+            elif key == "shift" and value == "yes":
+                self.note("WARNING: pair_modify shift yes: MD-MTK does not shift the pair energy")
+
+    def cmd_pair_coeff(self, rest, raw, comment):
+        if self.data_file is None:
+            stop("pair_coeff comes before read_data")
+        for word, r in zip(rest[:2], raw[:2]):
+            self.type_name_hint(r, list(type_range(word, self.ntypes, "atom type in pair_coeff")))
+        self.set_pair(rest[0], rest[1], rest[2:])
+
+    def set_pair(self, word_i, word_j, args):
+        if not self.pair_style:
+            stop("pair coefficients are given before pair_style")
+        if self.pair_hybrid:
+            if not args or args[0] not in PAIR_STYLES:
+                stop(f"pair_coeff {word_i} {word_j}: a sub-style of the hybrid pair style is expected")
+            style, args = args[0], args[1:]
+            if style not in [s for s, _ in self.pair_style]:
+                stop(f"pair_coeff {word_i} {word_j} {style}: this sub-style is not in pair_style")
+        else:
+            style = self.pair_style[0][0]
+        mdmtk, names, coulomb = PAIR_STYLES[style]
+        if mdmtk and len(args) < len(names):
+            stop(f"pair_coeff {word_i} {word_j} {style}: {len(names)} coefficients expected "
+                 f"({', '.join(names)})")
+        if mdmtk and len(args) > len(names):
+            self.note(f"WARNING: pair_coeff {word_i} {word_j} {style}: the cutoffs given for this pair "
+                      "were ignored; MD-MTK has one cutoff for all pairs")
+        coeffs = [number(a, f"pair_coeff {word_i} {word_j}") for a in args[:len(names)]]
+        for i in type_range(word_i, self.ntypes, "atom type in pair_coeff"):
+            for j in type_range(word_j, self.ntypes, "atom type in pair_coeff"):
+                if "*" in word_i + word_j and i > j:
+                    continue
+                pair = (min(i, j), max(i, j))
+                if coulomb:
+                    self.pair_coulomb.add(pair)
+                if mdmtk:
+                    old = self.pair_short.get(pair)
+                    if self.pair_hybrid == "hybrid/overlay" and old and old[0] != style:
+                        stop(f"types {pair[0]} and {pair[1]} have two short-range terms ({old[0]} and "
+                             f"{style}); MD-MTK has one per pair")
+                    self.pair_short[pair] = (style, coeffs)
+
+    # bonded interactions --------------------------------------------------------------
+    def bonded_command(self, kind, rest):
+        self.bonded_style[kind] = rest[0]
+        if rest[0] == "hybrid":
+            self.bonded_hybrid = getattr(self, "bonded_hybrid", set()) | {kind}
+
+    def cmd_bond_style(self, rest, raw, comment):
+        self.bonded_command("bond", rest)
+
+    def cmd_angle_style(self, rest, raw, comment):
+        self.bonded_command("angle", rest)
+
+    def cmd_dihedral_style(self, rest, raw, comment):
+        self.bonded_command("dihedral", rest)
+
+    def cmd_improper_style(self, rest, raw, comment):
+        self.bonded_command("improper", rest)
+
+    def cmd_bond_coeff(self, rest, raw, comment):
+        self.set_bonded("bond", rest[0], rest[1:])
+
+    def cmd_angle_coeff(self, rest, raw, comment):
+        self.set_bonded("angle", rest[0], rest[1:])
+
+    def cmd_dihedral_coeff(self, rest, raw, comment):
+        self.set_bonded("dihedral", rest[0], rest[1:])
+
+    def cmd_improper_coeff(self, rest, raw, comment):
+        self.set_bonded("improper", rest[0], rest[1:])
+
+    def set_bonded(self, kind, word, args):
+        if self.data_file is None:
+            stop(f"{kind}_coeff comes before read_data")
+        style = self.bonded_style[kind]
+        if style is None:
+            stop(f"{kind} coefficients are given before {kind}_style")
+        if style == "hybrid":
+            style, args = args[0], args[1:]
+        styles = BONDED_KINDS[kind]["styles"]
+        if style not in styles:
+            stop(f"{kind} style '{style}' is not supported (supported: {', '.join(sorted(styles))})")
+        names = styles[style][1]
+        if len(args) < len(names):
+            stop(f"{kind}_coeff {word}: {len(names)} coefficients expected ({', '.join(names)})")
+        coeffs = [number(a, f"{kind}_coeff {word}") for a in args[:len(names)]]
+        for t in type_range(word, self.ntypes_bonded[kind], f"{kind} type"):
+            self.bonded_coeff[kind][t] = (style, coeffs)
+
+    # constraints ----------------------------------------------------------------------
+    def cmd_fix(self, rest, raw, comment):
+        if len(rest) < 3:
+            return
+        style = rest[2]
+        if style.split("/")[0] == "rigid":
+            stop(f"fix {' '.join(rest[:3])}: rigid bodies are not supported, only rigid three-site water "
+                 "through fix shake or fix rattle")
+        if style not in ("shake", "rattle"):
+            return
+        if self.shake is not None:
+            stop("more than one fix shake / fix rattle")
+        if rest[1] != "all":
+            self.note(f"WARNING: fix {rest[0]} acts on group '{rest[1]}'; it was applied to all atoms")
+        lists, current = {"b": [], "a": []}, None
+        for w in rest[6:]:
+            if w in ("b", "a", "t", "m", "mol", "kbond"):
+                if w not in lists:
+                    stop(f"fix {style}: the keyword '{w}' is not supported; MD-MTK constrains only "
+                         "three-site water, given by its bond type (b) and angle type (a)")
+                current = w
+            elif current:
+                lists[current].append(w)
+        bond_types, angle_types = set(), set()
+        for w in lists["b"]:
+            bond_types.update(type_range(w, self.ntypes_bonded["bond"], "bond type in fix shake"))
+        for w in lists["a"]:
+            angle_types.update(type_range(w, self.ntypes_bonded["angle"], "angle type in fix shake"))
+        if not bond_types or not angle_types:
+            stop(f"fix {style}: both a bond type (b) and an angle type (a) are needed for rigid water")
+        self.shake = (bond_types, angle_types)
+
+    # ── results ──────────────────────────────────────────────────────────────────────
+    def energy(self, name, value):
+        return value * EV_TO_KCAL if (self.units == "metal" and name in ENERGY_PARAMETERS) else value
+
+    def atom_types(self):
+        """[(name, mass, charge)] for types 1..ntypes."""
+        by_type = {}
+        for t, _, _, _, q in self.atoms.values():
+            by_type.setdefault(t, set()).add(q)
+        result, used = [], set()
+        for t in range(1, self.ntypes + 1):
+            if t not in self.masses:
+                stop(f"no mass for atom type {t}")
+            if t in self.charges:
+                charge = self.charges[t]
+            else:
+                found = sorted(by_type.get(t, {0.0}))
+                if len(found) > 1:
+                    stop(f"atoms of type {t} carry different charges ({found[0]} to {found[-1]}); "
+                         "MD-MTK has one charge per atom type")
+                charge = found[0]
+            suggestion = self.names[0].get(t) or self.names[1].get(t) or self.names[2].get(t)
+            name = self.ask_name(t, self.masses[t], charge, used, suggestion)
+            used.add(name)
+            result.append((name, self.masses[t], charge))
+        return result
+
+    @staticmethod
+    def ask_name(t, mass, charge, used, suggestion=None):
+        """Name of an atom type, from standard input; an empty answer takes the suggestion."""
+        if suggestion in used or not re.fullmatch(r"[A-Za-z]\w*", suggestion or ""):
+            suggestion = None
+        offer = f" [{suggestion}]" if suggestion else ""
+        while True:
+            try:
+                name = input(f"Name of atom type {t} (mass {fmt(mass)}, charge {fmt(charge)}){offer}: ").strip()
+            except EOFError:
+                stop(f"no name for atom type {t}: standard input ended")
+            name = name or suggestion or ""
+            if not re.fullmatch(r"[A-Za-z]\w*", name):
+                print("  a name starts with a letter and has only letters, digits and _")
+            elif name in used:
+                print(f"  {name} is already the name of another type")
+            else:
+                return name
+
+    def pair_potentials(self, types):
+        """One (i, j, MD-MTK style, {parameter: value}) per pair of types."""
+        charged = [abs(q) > 0.0 for _, _, q in types]
+        result = []
+        for i in range(1, self.ntypes + 1):
+            for j in range(i, self.ntypes + 1):
+                short = self.pair_short.get((i, j))
+                if short is None and i != j and self.pair_hybrid != "hybrid/overlay":
+                    a, b = self.pair_short.get((i, i)), self.pair_short.get((j, j))
+                    if a and b and a[0] == b[0] and PAIR_STYLES[a[0]][0] == "lj":
+                        sigma = (math.sqrt(a[1][1] * b[1][1]) if self.pair_mix == "geometric"
+                                 else 0.5 * (a[1][1] + b[1][1]))
+                        short = (a[0], [math.sqrt(a[1][0] * b[1][0]), sigma])
+                        self.note(f"NOTE: {types[i-1][0]}-{types[j-1][0]} has no pair_coeff; "
+                                  f"mixed from the two types ({self.pair_mix})")
+                    elif a or b:
+                        stop(f"no pair_coeff for types {i} and {j}, and their styles cannot be mixed")
+                coulomb = (i, j) in self.pair_coulomb or (short and PAIR_STYLES[short[0]][2])
+                if charged[i-1] and charged[j-1] and not coulomb:
+                    self.note(f"WARNING: {types[i-1][0]}-{types[j-1][0]} has no Coulomb term in LAMMPS; "
+                              "MD-MTK always computes it from the charges")
+                style, params = "coul", {}
+                if short:
+                    mdmtk, names, _ = PAIR_STYLES[short[0]]
+                    values = dict(zip(names, short[1]))
+                    zero = values.get("epsilon") == 0.0 or (values.get("A") == 0.0 and values.get("C") == 0.0)
+                    if not zero:
+                        style = mdmtk
+                        params = {n: self.energy(n, v) for n, v in values.items()}
+                result.append((i, j, style, params))
+        return result
+
+    def rigid_waters(self):
+        """Take the constrained water molecules out of the bond and angle lists."""
+        if self.shake is None:
+            return [], []
+        bond_types, angle_types = self.shake
+        bonds = {}
+        for term in self.terms.get("Bonds", []):
+            bonds[frozenset(term[1:])] = term
+        templates, waters, used_bonds = [], [], set()
+        angles_left = []
+        for term in self.terms.get("Angles", []):
+            atype, h1, o, h2 = term
+            if atype not in angle_types:
+                angles_left.append(term)
+                continue
+            b1, b2 = bonds.get(frozenset((o, h1))), bonds.get(frozenset((o, h2)))
+            if not b1 or not b2 or b1[0] not in bond_types or b2[0] not in bond_types or b1[0] != b2[0]:
+                stop(f"angle {h1}-{o}-{h2} is constrained but its two bonds are not constrained bonds of "
+                     "one type; MD-MTK constrains only whole three-site water molecules")
+            if self.atoms[h1][0] != self.atoms[h2][0]:
+                stop(f"constrained angle {h1}-{o}-{h2}: the two outer atoms are of different types")
+            for kind, t in (("bond", b1[0]), ("angle", atype)):
+                if t not in self.bonded_coeff[kind]:
+                    stop(f"no coefficients for {kind} type {t}, needed for the rigid geometry")
+            r_oh = self.bonded_coeff["bond"][b1[0]][1][1]
+            theta = self.bonded_coeff["angle"][atype][1][1]
+            if (r_oh, theta) not in templates:
+                templates.append((r_oh, theta))
+            waters.append([templates.index((r_oh, theta)) + 1, o, h1, h2])
+            used_bonds.update((frozenset((o, h1)), frozenset((o, h2))))
+        bonds_left = []
+        for term in self.terms.get("Bonds", []):
+            if frozenset(term[1:]) in used_bonds:
+                continue
+            if term[0] in bond_types:
+                stop(f"bond {term[1]}-{term[2]} is constrained but is not part of a water molecule; "
+                     "MD-MTK constrains only three-site water")
+            bonds_left.append(term)
+        self.terms["Bonds"], self.terms["Angles"] = bonds_left, angles_left
+        return templates, waters
+
+    def bonded_potentials(self, kind, key):
+        """Potentials of the types still in use, and the terms renumbered to match."""
+        terms = self.terms.get(key, [])
+        ntypes = self.ntypes_bonded[kind]
+        used = sorted({term[0] for term in terms})
+        keep = used if self.shake else list(range(1, ntypes + 1))
+        new_type = {t: n + 1 for n, t in enumerate(keep)}
+        if terms and keep != list(range(1, len(keep) + 1)):
+            self.note(f"NOTE: {kind} types renumbered after the rigid molecules were taken out: "
+                      + ", ".join(f"{t} -> {new_type[t]}" for t in keep))
+        for term in terms:
+            term[0] = new_type[term[0]]
+        potentials = []
+        for t in keep:
+            if t not in self.bonded_coeff[kind]:
+                stop(f"no coefficients for {kind} type {t}")
+            style, coeffs = self.bonded_coeff[kind][t]
+            mdmtk, names = BONDED_KINDS[kind]["styles"][style]
+            values = {n: self.energy(n, v) for n, v in zip(names, coeffs)}
+            if style == "cvff":
+                if values.pop("n") != 2:
+                    stop("improper style cvff: MD-MTK has it only for n = 2")
+                values["d"] = int(values["d"])
+            potentials.append((mdmtk, values))
+        return potentials
+
+
+# ── writing ────────────────────────────────────────────────────────────────────────────
+def fmt(value):
+    if isinstance(value, int):
+        return str(value)
+    return repr(float(value))
+
+
+def write_config(path, conv, waters):
+    ids = sorted(conv.atoms)
+    new_id = {aid: n + 1 for n, aid in enumerate(ids)}
+    out = [f'  "Box length" : {conv.box:.6f}']
+    rows = [f"{conv.atoms[a][0]:5d},{conv.atoms[a][1]:14.6f},{conv.atoms[a][2]:14.6f},{conv.atoms[a][3]:14.6f}"
+            for a in ids]
+    out.append('  "Positions"  : [\n' + ",\n".join(rows) + "]")
+    counts = {}
+    lists = [(key, conv.terms.get(key, [])) for key, _ in BONDED.values()] + [("Rigid waters", waters)]
+    for key, terms in lists:
+        if not terms:
+            continue
+        rows = [",".join(f"{x:7d}" for x in [term[0]] + [new_id[a] for a in term[1:]]) for term in terms]
+        out.append(f'  "{key}"  : [\n' + ",\n".join(rows) + "]")
+        counts[key] = len(rows)
+    with open(path, "w") as f:
+        f.write(" {\n" + ",\n".join(out) + "\n }\n")
+    return counts, ids != list(range(1, len(ids) + 1))
+
+
+def write_forcefield(path, types, pairs, bonded, templates):
+    def block(key, entries):
+        pad = " " * (len(key) + 6)
+        return f'"{key}" : [' + (",\n" + pad).join(entries) + "]"
+
+    blocks = [block("Atom type", [f'{{"Name" : "{n}", "Mass" : {fmt(m)}, "Charge" : {fmt(q)}}}'
+                                  for n, m, q in types])]
+    entries = []
+    for i, j, style, params in pairs:
+        text = f'{{"Pair": ["{types[i-1][0]}", "{types[j-1][0]}"], "pair_style": "{style}"'
+        text += "".join(f', "{n}": {fmt(v)}' for n, v in params.items())
+        entries.append(text + "}")
+    blocks.append(block("Pair potential", entries))
+    for kind, info in BONDED_KINDS.items():
+        if bonded[kind]:
+            blocks.append(block(info["key"], [
+                f'{{"{info["tag"]}" : "{style}"' + "".join(f', "{n}" : {fmt(v)}' for n, v in values.items()) + "}"
+                for style, values in bonded[kind]]))
+    if templates:
+        blocks.append(block("Rigid water", [f'{{"Name" : "water{n}", "r_OH" : {fmt(r)}, "theta_HOH" : {fmt(t)}}}'
+                                            for n, (r, t) in enumerate(templates, start=1)]))
+    with open(path, "w") as f:
+        f.write("{\n" + ",\n".join(blocks) + "\n}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Convert a LAMMPS set-up into the MD-MTK files config.json and forcefield.json.")
+    parser.add_argument("input", help="LAMMPS input file; its read_data command names the data file")
+    parser.add_argument("config", help="configuration file to write; forcefield.json is written next to it")
+    args = parser.parse_args()
+
+    conv = Converter(args.input)
+    conv.run()
+    types = conv.atom_types()
+    pairs = conv.pair_potentials(types)
+    templates, waters = conv.rigid_waters()
+    bonded = {kind: conv.bonded_potentials(kind, key)
+              for kind, key in (("bond", "Bonds"), ("angle", "Angles"),
+                                ("dihedral", "Dihedrals"), ("improper", "Impropers"))}
+
+    forcefield = os.path.join(os.path.dirname(args.config), "forcefield.json")
+    counts, renumbered = write_config(args.config, conv, waters)
+    write_forcefield(forcefield, types, pairs, bonded, templates)
+
+    # ── report ────────────────────────────────────────────────────────────────────────
+    print(f"read     {args.input}, {conv.data_file}")
+    print(f"written  {args.config}, {forcefield}")
+    print(f"  units {conv.units}, atom style {conv.atom_style}, box length {conv.box:.6f}, {len(conv.atoms)} atoms"
+          + "".join(f", {n} {key.lower()}" for key, n in counts.items()))
+    print("  atom types: " + ", ".join(f"{n} (mass {fmt(m)}, charge {fmt(q)})" for n, m, q in types))
+    cutoffs = sorted({a[-1] for _, a in conv.pair_style if a})
+    inner = sorted({a[0] for s, a in conv.pair_style if s.endswith("/mdf") and len(a) > 1})
+    if cutoffs:
+        print('  for input.json: "Cutoff distance" ' + " / ".join(fmt(c) for c in cutoffs)
+              + ("".join(f', "MDF distance" {fmt(c)}' for c in inner)))
+    if len(cutoffs) > 1 or len(inner) > 1:
+        conv.note("WARNING: pair_style has several cutoffs; MD-MTK has one cutoff and one MDF distance")
+    if renumbered:
+        conv.note("NOTE: the atom IDs were not 1..N and have been renumbered in increasing order")
+    for note in conv.notes:
+        print("  " + note)
+
+
+if __name__ == "__main__":
+    main()

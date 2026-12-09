@@ -14,6 +14,7 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 | `include/` | `md_mtk.mod`, the only module file a driver needs (generated) |
 | `tests/` | `test_settle.f90` |
 | `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`: input files and the matching LAMMPS inputs |
+| `utils/` | `lammps2config.py`: LAMMPS input file (with its `read_data` file) → `config.json` and `forcefield.json`, including rigid water from `fix shake` (`utils/lammps2config.py in.lmp config.json`; details in the script's header) |
 | `docs/` | Notes and plans from earlier work |
 
 `bin/`, `lib/` and `include/` are created by the build and are not tracked. File names in the rest of this document are given without the folder: sources are in `src/`, notes in `docs/`.
