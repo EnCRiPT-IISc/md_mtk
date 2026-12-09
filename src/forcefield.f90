@@ -335,7 +335,7 @@ contains
       call jCore%get(p,'K1',DihedralPotential%arg(1),is_found)
       call jCore%get(p,'K2',DihedralPotential%arg(2),is_found)
       call jCore%get(p,'K3',DihedralPotential%arg(3),is_found)
-      call jCore%get(p,'K3',DihedralPotential%arg(4),is_found)
+      call jCore%get(p,'K4',DihedralPotential%arg(4),is_found)
       DihedralPotential%arg(1:4)=DihedralPotential%arg(1:4)/TO_KCAL
     case Default
       write(0,'(2a,i5,4x,2a)')__FILE__,':',__LINE__, &
