@@ -1,4 +1,8 @@
-# Accuracy of the vector pair kernels (`forces_avx.c`)
+# Accuracy of the vector pair kernels (`src/forces_avx.c`)
+
+Paths: the code was reorganised on 2026-12-09, after the measurements. Sources are in
+`src/`, the example inputs in `examples/` (so `CaCO3/` below is `examples/CaCO3/`), and
+the program is `bin/simulate`.
 
 Notes from 2026-12-09, measured on an Apple M-series laptop (the NEON path) at commit a15a7d1.
 **No code was changed.** The x86 paths were read but not run; the last section says what to
@@ -166,12 +170,15 @@ suggests, and what the step costs.
 
 ### 1. Scalar reference
 
-Make a copy of `forces_avx.c` in which the vector loops never run, and build `simulate` with
-it in place of the original:
+Replace `src/forces_avx.c` by a version in which the vector loops never run, build, and
+keep the program under another name:
 
 ```bash
+cp src/forces_avx.c /tmp/forces_avx.orig.c
 sed -e 's/for (; k <= tot - 16; k += 16) {/for (; 0; ) {/' \
-    -e 's/for (; k <= tot - 4; k += 4) {/for (; 0; ) {/' forces_avx.c > forces_scalar.c
+    -e 's/for (; k <= tot - 4; k += 4) {/for (; 0; ) {/' /tmp/forces_avx.orig.c > src/forces_avx.c
+make && cp bin/simulate bin/simulate_scalar
+git checkout src/forces_avx.c && make
 ```
 
 Run the `CaCO3/` inputs with `"Number of timesteps": 0` on 1 rank and read the last column

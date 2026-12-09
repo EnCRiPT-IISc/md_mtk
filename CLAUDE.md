@@ -3,27 +3,46 @@
 Fortran/C molecular dynamics code with 3D Cartesian MPI domain decomposition.
 Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE ensemble.
 
+## Folder layout
+
+| Folder | Contents |
+|--------|----------|
+| `src/` | All source files (`*.f90`, `forces_avx.c`, `consts.inc`) |
+| `build/` | The `Makefile` (tracked) and, after a build, the object files and the internal module files (`*.mod`, `*.smod`); an optional untracked `Makefile.local` |
+| `bin/` | `simulate` (generated) |
+| `lib/` | `libmd_mtk.dylib` on macOS, `libmd_mtk.so` on Linux (generated) |
+| `include/` | `md_mtk.mod`, the only module file a driver needs (generated) |
+| `tests/` | `test_settle.f90` |
+| `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`: input files and the matching LAMMPS inputs |
+| `docs/` | Notes and plans from earlier work |
+
+`bin/`, `lib/` and `include/` are created by the build and are not tracked. File names in the rest of this document are given without the folder: sources are in `src/`, notes in `docs/`.
+
 ## Build & run
 
 ```bash
-make                        # builds ./simulate and the shared library (libmd_mtk.dylib on macOS, libmd_mtk.so on Linux)
+make                        # builds bin/simulate, the shared library in lib/ and include/md_mtk.mod
 make info                   # shows the system, compiler, flags and paths in use
 make install                # copies md_mtk.mod and the library under PREFIX (default ~/.local)
-make clean                  # removes *.o *.mod *.smod *.so *.dylib simulate
-./simulate                  # nprocs=1 (direct, no mpirun)
-mpirun -n 4 ./simulate      # multi-rank
+make test_settle            # builds build/test_settle
+make clean                  # removes everything the build made in build/, bin/, lib/ and include/
+cd examples/CaCO3
+../../bin/simulate                # nprocs=1 (direct, no mpirun)
+mpirun -n 4 ../../bin/simulate    # multi-rank
 ```
 
-One `Makefile` serves both machines. It picks its settings from `uname` and the variable `COMPILER`: macOS with `gnu` (`mpifort`/`mpicc`, Open MPI) and Linux with `intel` (`mpiifx`/`mpiicx`, Intel MPI). gfortran on Linux is not offered because Intel MPI has no `mpi_f08` module for it. Machine-specific paths and flags go in an untracked `Makefile.local` (for example `FFTW_DIR`, `JSON_INC`, `JSON_LIB`, `EXTRA_F_FLAG`), not in the `Makefile`.
+The build is described in `build/Makefile`; the `Makefile` in the top folder only passes its targets on (`make -C build`), so `make` works in either place. One `build/Makefile` serves both machines. It picks its settings from `uname` and the variable `COMPILER`: macOS with `gnu` (`mpifort`/`mpicc`, Open MPI) and Linux with `intel` (`mpiifx`/`mpiicx`, Intel MPI). gfortran on Linux is not offered because Intel MPI has no `mpi_f08` module for it. Machine-specific paths and flags go in an untracked `build/Makefile.local` (for example `FFTW_DIR`, `JSON_INC`, `JSON_LIB`, `EXTRA_F_FLAG`), not in the `Makefile`.
+
+Sources are found through `VPATH = ../src`. Module files are written where the compiler runs (`build/`); only `md_mtk.mod` is copied to `include/`. A new source file needs its object in `OBJECTS` and a dependency line in `build/Makefile`.
 
 External dependencies: FFTW3 with MPI support, jsonfortran.
 
-Input files read at startup: `input.json`, `config.json`, `forcefield.json`.
-Output written to `sim.log` (appended, not overwritten — delete before a fresh run).
+Input files read at startup from the folder the program is run in: `input.json`, `config.json`, `forcefield.json`.
+Output written there to `sim.log` (appended, not overwritten — delete before a fresh run).
 
 ## Verification and benchmark systems
 
-Three example systems, each with the MD-MTK inputs (`input.json`, `config.json`, `forcefield.json`) and a `lammps/` folder with the matching LAMMPS input and data file:
+Three example systems in `examples/`, each with the MD-MTK inputs (`input.json`, `config.json`, `forcefield.json`) and a `lammps/` folder with the matching LAMMPS input and data file:
 
 | Folder | System |
 |--------|--------|
@@ -34,14 +53,14 @@ Three example systems, each with the MD-MTK inputs (`input.json`, `config.json`,
 To run one:
 
 ```bash
-cp CaCO3/input.json CaCO3/config.json CaCO3/forcefield.json .
+cd examples/CaCO3
 rm -f sim.log
-mpirun -n 4 ./simulate
+mpirun -n 4 ../../bin/simulate
 ```
 
 There is no stored reference log. Checks:
 - `CaCO3/`, first line of `sim.log` (total energy, last column), Apple M-series, commit a15a7d1: −21524.7406 on 1 rank. Other rank counts should agree within about 0.005 kcal/mol (rank counts differed by up to 0.002 on the earlier `benchmark/` inputs; this was not re-measured here). `CaCO3/input.json` runs 2000 steps, as the LAMMPS input does.
-- The vector pair kernels differ from the scalar code by about 0.016 kcal/mol in this number (scalar: −21524.7251). That agreement is partly a cancellation of errors; see `PAIR_KERNEL_ACCURACY_NOTES.md`.
+- The vector pair kernels differ from the scalar code by about 0.016 kcal/mol in this number (scalar: −21524.7251). That agreement is partly a cancellation of errors; see `docs/PAIR_KERNEL_ACCURACY_NOTES.md`.
 - Trajectories diverge after the first steps (Lyapunov chaos) — check energy conservation, not trajectory identity.
 
 The earlier `benchmark/` folder (removed 2026-12-09) held the same configuration as `CaCO3/` with two differences in `forcefield.json`: Ca–O and O–O were plain `buck`, and the oxygen masses were 15.099 (a typo). Numbers quoted for "the benchmark" in this file and in the notes files (step-0 energy −21525.0036 at 4 ranks) refer to those inputs; `benchmark/forcefield.json` and `benchmark/sim.log` are in the git history before that date.
@@ -69,16 +88,16 @@ complex.
 
 What limits efficiency at 3–4 ranks is the **small grain size**: about 1500 atoms per rank at 4 ranks, each with about 6 ghost atoms per local atom. The neighbor build and ghost updates do not shrink in proportion.
 
-For results on a 2-socket Xeon machine and the comparison with LAMMPS, see `LAMMPS_COMPARISON_NOTES.md`. Points from that work that matter when running elsewhere:
+For results on a 2-socket Xeon machine and the comparison with LAMMPS, see `docs/LAMMPS_COMPARISON_NOTES.md`. Points from that work that matter when running elsewhere:
 - Build FFTW with optimisation (do not set `CFLAGS` when configuring it); an unoptimised FFTW made the FFTs about 7× slower.
 - Pin ranks, and on a 2-socket machine split them across both sockets.
 
 ## Profiling (macOS)
 
-Run `./simulate` directly (not via `mpirun`) so the PID is unambiguous:
+Run `simulate` directly (not via `mpirun`) so the PID is unambiguous:
 
 ```bash
-./simulate &
+../../bin/simulate &
 sample $! 18 -file /tmp/md_profile.txt
 ```
 
@@ -104,7 +123,7 @@ Both defined in `consts.f90`.
 | `neigh_list.f90` | Submodule: cell-list neighbor builder with skin criterion |
 | `settle.f90` | Submodule: rigid three-site water (input checks, local molecule list, SETTLE position and velocity stages) |
 | `settle_kern.f90` | Module `settle_kernels`: the SETTLE arithmetic for one molecule, in double precision, no dependence on the rest of the code |
-| `test_settle.f90` | Standalone test of the kernels (`make test_settle && ./test_settle`) |
+| `test_settle.f90` | Standalone test of the kernels in `tests/` (`make test_settle && build/test_settle`) |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
 | `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` (for hybrid Monte Carlo) |
 | `forcefield.f90` | FF parameter tables loaded from `forcefield.json` |
@@ -130,7 +149,7 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - `local_index(gid)` / `ghost_index(gid)` — O(1) global-ID → local array index maps, rebuilt each step.
 
 ### Rigid water (`settle.f90`, `settle_kern.f90`)
-- Input: a `"Rigid water"` template in `forcefield.json` (`r_OH`, `theta_HOH` in degrees) and a flat `"Rigid waters"` list in `config.json` with records `template, O, H1, H2`. Atoms of a rigid water must not appear in `Bonds`/`Angles`. Example in `SPC_E/`; `SPC_E/make_config.py` converts a flexible-water config.
+- Input: a `"Rigid water"` template in `forcefield.json` (`r_OH`, `theta_HOH` in degrees) and a flat `"Rigid waters"` list in `config.json` with records `template, O, H1, H2`. Atoms of a rigid water must not appear in `Bonds`/`Angles`. Example in `examples/SPC_E/`; `examples/SPC_E/make_config.py` converts a flexible-water config.
 - **Whole-molecule ownership**: a rigid molecule belongs to the rank whose sub-domain contains its oxygen. `distribute_particles` and `migrate_particles` decide by the oxygen and move all three atoms together, with the same periodic shift. All three atoms are therefore local on one rank; the constraint needs no communication and no minimum image.
 - A hydrogen can lie up to `rigid_dmax` (O–H distance) outside its rank's sub-domain. The ghost extent in `mpi_domain.f90` and the SPME brick margin are widened by `rigid_dmax`; it is zero when there are no rigid molecules, and all results are then unchanged. The cell list needs no change because binning clamps positions to the grid.
 - `rigid_init` (start-up, before the decomposition) makes each molecule whole and places it exactly on its template, keeping centre of mass, plane and bisector; it aborts if an atom has to move more than 0.5 Å. The placement loop is `rigid_place`, also used by `scatter_positions`. `build_rigid_local` rebuilds the list of local index triples after every `build_atom_index_map`.
@@ -199,7 +218,7 @@ All kernels share the same loop structure:
 - **aarch64 (Apple Silicon)**: native NEON 4-wide inner loop (`<arm_neon.h>`, FMA) → scalar tail; uses `fast_exp_neon` / `fast_erfc_neon` instead of `sse2neon.h`
 - **x86 non-AVX-512**: SSE 4-wide → scalar tail
 
-Accuracy of the vector loops (reciprocal estimates in the square root and in `erfc`, measured on NEON, to be tested on x86): see `PAIR_KERNEL_ACCURACY_NOTES.md`. The step-0 agreement with the scalar code is partly a cancellation of two errors; do not fix one of them alone.
+Accuracy of the vector loops (reciprocal estimates in the square root and in `erfc`, measured on NEON, to be tested on x86): see `docs/PAIR_KERNEL_ACCURACY_NOTES.md`. The step-0 agreement with the scalar code is partly a cancellation of two errors; do not fix one of them alone.
 
 Outer loop over local atoms; inner loop over neighbors. Every pair, local–local or local–ghost, gets its full energy and Newton's 3rd law on both atoms. Kernels accumulate into Fortran-zeroed arrays — they do not reset them on entry.
 
