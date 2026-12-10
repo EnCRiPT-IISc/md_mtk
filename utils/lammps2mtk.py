@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Convert a LAMMPS simulation set-up into the MD-MTK files config.json and forcefield.json.
+"""Convert a LAMMPS simulation set-up into the three MD-MTK input files.
 
-usage: lammps2config.py <LAMMPS input file> <config.json>
+usage: lammps2mtk.py <LAMMPS input file>
 
 The LAMMPS input file (the script given to LAMMPS, e.g. in.lmp) must contain a read_data
-command; the data file it names is looked up relative to the input file. Two files are
-written: the configuration under the name given as second argument, and forcefield.json
-in the same folder.
+command; the data file it names is looked up relative to the input file. Three files are
+written in the folder the script is run in, replacing files of the same name:
+    input.json   forcefield.json   config.json
 
 Conditions: units real or metal (energies in metal units are converted to kcal/mol),
 boundary p p p, a cubic orthogonal box.
@@ -18,6 +18,8 @@ such as "variable Ow equal 4" are substituted):
   bond_style, bond_coeff, angle_style, angle_coeff, dihedral_style, dihedral_coeff,
   improper_style, improper_coeff
   fix shake / fix rattle            rigid three-site water
+  neighbor, timestep, run, run_style respa, velocity ... create, thermo, dump,
+  kspace_style                      for input.json
 Read from the data file: box, Masses, Atoms, Bonds, Angles, Dihedrals, Impropers and the
 coefficient sections. As in LAMMPS, a command that comes after read_data replaces what
 the data file gave.
@@ -51,7 +53,25 @@ forcefield.json
                     and angle leave "Bonds" and "Angles"; bond and angle types that are
                     left without terms are dropped and the others renumbered.
 
-Not written: input.json. The cutoffs found in pair_style are printed for it.
+input.json
+  "Forcefield file", "Config file"   forcefield.json and config.json
+  "Cutoff distance", "MDF distance"  from pair_style (the MDF distance only with an
+                                     .../mdf style)
+  "Neighbor list skin"               neighbor; the LAMMPS default (2.0) if absent
+  "Timestep"                         timestep, in fs; the LAMMPS default (1 fs) if absent
+  "Number of timesteps"              sum of the run commands; 0 if there is none
+  "respa"                            run_style respa N n1 ...: "loop factors" are n1 ...,
+                                     "levels" those of bond, angle, dihedral, improper,
+                                     pair and kspace, with the LAMMPS defaults for the
+                                     ones not given. Left out without run_style respa.
+  "Temperature", "Random number seed"  velocity ... create T seed. Without it: the
+                                     temperature of the first fix with a "temp" keyword,
+                                     else 300 with a warning; seed 12345.
+  "Print frequency"                  thermo; 0 if absent (MD-MTK then writes no energies)
+  "Dump frequency"                   interval of the first dump command; 0 if absent.
+                                     MD-MTK does not read this key yet.
+  "kspace"                           false only if LAMMPS has neither kspace_style nor a
+                                     .../coul/long pair style
 """
 import argparse
 import math
@@ -112,7 +132,7 @@ BONDED_KINDS = {
 }
 
 def stop(message):
-    sys.exit(f"lammps2config: {message}")
+    sys.exit(f"lammps2mtk: {message}")
 
 
 # ── reading the two LAMMPS files ───────────────────────────────────────────────────────
@@ -247,6 +267,17 @@ class Converter:
         self.bonded_style = {kind: None for kind in BONDED_KINDS}
         self.bonded_coeff = {kind: {} for kind in BONDED_KINDS}   # type -> (LAMMPS style, [coefficients])
         self.shake = None                 # (bond types, angle types)
+        # for input.json
+        self.skin = None
+        self.timestep = None
+        self.nsteps = 0
+        self.respa = None                 # (loop factors, {keyword: level})
+        self.temperature = None
+        self.fix_temperature = None
+        self.seed = None
+        self.thermo = 0
+        self.dump = None
+        self.kspace = False
 
     def note(self, text):
         if text not in self.notes:
@@ -511,11 +542,124 @@ class Converter:
         for t in type_range(word, self.ntypes_bonded[kind], f"{kind} type"):
             self.bonded_coeff[kind][t] = (style, coeffs)
 
+    # run settings ---------------------------------------------------------------------
+    def cmd_neighbor(self, rest, raw, comment):
+        self.skin = number(rest[0], "neighbor skin")
+
+    def cmd_timestep(self, rest, raw, comment):
+        self.timestep = number(rest[0], "timestep")
+
+    def cmd_run(self, rest, raw, comment):
+        self.nsteps += integer(rest[0], "number of steps in run")
+
+    def cmd_thermo(self, rest, raw, comment):
+        self.thermo = integer(rest[0], "thermo interval")
+
+    def cmd_dump(self, rest, raw, comment):
+        if len(rest) < 4:
+            return
+        every = integer(rest[3], "dump interval")
+        if self.dump is None:
+            self.dump = every
+        elif every != self.dump:
+            self.note(f"NOTE: several dump commands; the interval of the first ({self.dump}) was used")
+
+    def cmd_kspace_style(self, rest, raw, comment):
+        self.kspace = rest[0] != "none"
+
+    def cmd_velocity(self, rest, raw, comment):
+        if len(rest) >= 4 and rest[1] == "create":
+            self.temperature = number(rest[2], "temperature in velocity")
+            self.seed = integer(rest[3], "seed in velocity")
+
+    def cmd_run_style(self, rest, raw, comment):
+        if rest[0] == "verlet":
+            self.respa = None
+            return
+        if rest[0] != "respa":
+            stop(f"run_style {rest[0]} is not supported (verlet or respa)")
+        nlevels = integer(rest[1], "number of respa levels")
+        factors = [integer(w, "respa loop factor") for w in rest[2:1 + nlevels]]
+        if len(factors) != nlevels - 1:
+            stop(f"run_style respa {nlevels}: {nlevels - 1} loop factors expected")
+        levels, words = {}, rest[1 + nlevels:]
+        k = 0
+        while k < len(words):
+            key = words[k]
+            if key in ("bond", "angle", "dihedral", "improper", "pair", "kspace"):
+                levels[key] = integer(words[k + 1], f"respa level of {key}")
+                k += 2
+            elif key == "hybrid":
+                given = []
+                while k + 1 < len(words) and re.fullmatch(r"[0-9]+", words[k + 1]):
+                    given.append(int(words[k + 1]))
+                    k += 1
+                k += 1
+                if len(set(given)) != 1:
+                    stop("run_style respa hybrid: the pair sub-styles are on different levels; "
+                         "MD-MTK has one level for all pair forces")
+                levels["pair"] = given[0]
+            else:
+                stop(f"run_style respa: the keyword '{key}' is not supported "
+                     "(MD-MTK does not split the pair force into inner, middle and outer parts)")
+        for key, level in levels.items():
+            if not 1 <= level <= nlevels:
+                stop(f"run_style respa: level {level} of {key} is outside 1..{nlevels}")
+        self.respa = (factors, levels, nlevels)
+
+    def input_settings(self):
+        """Key/value pairs of input.json, in the order of the example files."""
+        cutoffs = sorted({a[-1] for _, a in self.pair_style if a})
+        inner = sorted({a[0] for s, a in self.pair_style if s.endswith("/mdf") and len(a) > 1})
+        if not cutoffs:
+            stop("no cutoff found in pair_style")
+        if len(cutoffs) > 1 or len(inner) > 1:
+            self.note("WARNING: pair_style has several cutoffs; MD-MTK has one cutoff and one MDF "
+                      "distance, the largest of each was used")
+        metal = self.units == "metal"
+        out = [("Forcefield file", '"forcefield.json"'), ("Config file", '"config.json"'),
+               ("Cutoff distance", fmt(cutoffs[-1]))]
+        if inner:
+            out.append(("MDF distance", fmt(inner[-1])))
+        out.append(("Neighbor list skin", fmt(self.skin if self.skin is not None else 2.0)))
+        if self.timestep is None:
+            timestep = 1.0                              # LAMMPS default: 1 fs in both unit styles
+        else:
+            timestep = self.timestep * 1000.0 if metal else self.timestep
+        out.append(("Timestep", fmt(timestep)))
+        out.append(("Number of timesteps", str(self.nsteps)))
+        if self.respa:
+            factors, levels, nlevels = self.respa
+            bond = levels.get("bond", 1)
+            angle = levels.get("angle", bond)
+            dihedral = levels.get("dihedral", angle)
+            improper = levels.get("improper", dihedral)
+            pair = levels.get("pair", nlevels)
+            kspace = levels.get("kspace", nlevels)
+            out.append(("respa", '{"loop factors" : ' + str(factors) + ', "levels" : '
+                        + str([bond, angle, dihedral, improper, pair, kspace]) + "}"))
+        temperature = self.temperature if self.temperature is not None else self.fix_temperature
+        if temperature is None:
+            temperature = 300.0
+            self.note('WARNING: no temperature found (velocity ... create, or a fix with "temp"); '
+                      '"Temperature" was set to 300')
+        out.append(("Temperature", fmt(temperature)))
+        out.append(("Print frequency", str(self.thermo)))
+        out.append(("Dump frequency", str(self.dump or 0)))
+        out.append(("Random number seed", str(self.seed if self.seed is not None else 12345)))
+        if not self.kspace and not any(PAIR_STYLES[s][2] for s, _ in self.pair_style):
+            out.append(("kspace", "false"))
+        return out
+
     # constraints ----------------------------------------------------------------------
     def cmd_fix(self, rest, raw, comment):
         if len(rest) < 3:
             return
         style = rest[2]
+        if "temp" in rest[3:-1] and self.fix_temperature is None:
+            word = rest[rest.index("temp", 3) + 1]
+            if re.fullmatch(r"[-+]?[0-9.]+([eE][-+]?[0-9]+)?", word):
+                self.fix_temperature = float(word)
         if style.split("/")[0] == "rigid":
             stop(f"fix {' '.join(rest[:3])}: rigid bodies are not supported, only rigid three-site water "
                  "through fix shake or fix rattle")
@@ -741,11 +885,18 @@ def write_forcefield(path, types, pairs, bonded, templates):
         f.write("{\n" + ",\n".join(blocks) + "\n}\n")
 
 
+def write_input(path, settings):
+    width = max(len(key) for key, _ in settings) + 2
+    lines = [f'  {chr(34) + key + chr(34):<{width}} : {value}' for key, value in settings]
+    with open(path, "w") as f:
+        f.write("{\n" + ",\n".join(lines) + "\n}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Convert a LAMMPS set-up into the MD-MTK files config.json and forcefield.json.")
+        description="Convert a LAMMPS set-up into the MD-MTK files input.json, forcefield.json "
+                    "and config.json, written in the current folder.")
     parser.add_argument("input", help="LAMMPS input file; its read_data command names the data file")
-    parser.add_argument("config", help="configuration file to write; forcefield.json is written next to it")
     args = parser.parse_args()
 
     conv = Converter(args.input)
@@ -756,24 +907,19 @@ def main():
     bonded = {kind: conv.bonded_potentials(kind, key)
               for kind, key in (("bond", "Bonds"), ("angle", "Angles"),
                                 ("dihedral", "Dihedrals"), ("improper", "Impropers"))}
+    settings = conv.input_settings()
 
-    forcefield = os.path.join(os.path.dirname(args.config), "forcefield.json")
-    counts, renumbered = write_config(args.config, conv, waters)
-    write_forcefield(forcefield, types, pairs, bonded, templates)
+    counts, renumbered = write_config("config.json", conv, waters)
+    write_forcefield("forcefield.json", types, pairs, bonded, templates)
+    write_input("input.json", settings)
 
     # ── report ────────────────────────────────────────────────────────────────────────
     print(f"read     {args.input}, {conv.data_file}")
-    print(f"written  {args.config}, {forcefield}")
+    print(f"written  input.json, forcefield.json, config.json in {os.getcwd()}")
     print(f"  units {conv.units}, atom style {conv.atom_style}, box length {conv.box:.6f}, {len(conv.atoms)} atoms"
           + "".join(f", {n} {key.lower()}" for key, n in counts.items()))
     print("  atom types: " + ", ".join(f"{n} (mass {fmt(m)}, charge {fmt(q)})" for n, m, q in types))
-    cutoffs = sorted({a[-1] for _, a in conv.pair_style if a})
-    inner = sorted({a[0] for s, a in conv.pair_style if s.endswith("/mdf") and len(a) > 1})
-    if cutoffs:
-        print('  for input.json: "Cutoff distance" ' + " / ".join(fmt(c) for c in cutoffs)
-              + ("".join(f', "MDF distance" {fmt(c)}' for c in inner)))
-    if len(cutoffs) > 1 or len(inner) > 1:
-        conv.note("WARNING: pair_style has several cutoffs; MD-MTK has one cutoff and one MDF distance")
+    print("  input.json: " + ", ".join(f"{key} {value}" for key, value in settings[2:]))
     if renumbered:
         conv.note("NOTE: the atom IDs were not 1..N and have been renumbered in increasing order")
     for note in conv.notes:

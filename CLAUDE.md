@@ -14,7 +14,7 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 | `include/` | `md_mtk.mod`, the only module file a driver needs (generated) |
 | `tests/` | `test_settle.f90` |
 | `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`: input files and the matching LAMMPS inputs |
-| `utils/` | `lammps2config.py`: LAMMPS input file (with its `read_data` file) → `config.json` and `forcefield.json`, including rigid water from `fix shake` (`utils/lammps2config.py in.lmp config.json`; details in the script's header) |
+| `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; details in the script's header) |
 | `docs/` | Notes and plans from earlier work |
 
 `bin/`, `lib/` and `include/` are created by the build and are not tracked. File names in the rest of this document are given without the folder: sources are in `src/`, notes in `docs/`.
@@ -39,7 +39,9 @@ Sources are found through `VPATH = ../src`. Module files are written where the c
 External dependencies: FFTW3 with MPI support, jsonfortran.
 
 Input files read at startup from the folder the program is run in: `input.json`, `config.json`, `forcefield.json`.
-Output written there to `sim.log` (appended, not overwritten — delete before a fresh run).
+The energies are written there to a log named after the configuration file: `sim.<name>.log` for `"Config file" : "<name>.json"` (so `sim.config.log` for `config.json`). A folder in the configuration file's name is dropped; the log is always in the folder of the run. Starting the program replaces an existing log of that name; later `run` calls in the same process append to it. `LogFile` is set in `read_input`.
+
+`"Print frequency"` in `input.json` is the interval between lines of the log; 0 sets `PrintLog` to false, and then nothing is written, not even the starting energies. `lammps2mtk.py` also writes a `"Dump frequency"` key (from the LAMMPS `dump` command), which the code does not read yet.
 
 ## Verification and benchmark systems
 
@@ -55,12 +57,11 @@ To run one:
 
 ```bash
 cd examples/CaCO3
-rm -f sim.log
 mpirun -n 4 ../../bin/simulate
 ```
 
 There is no stored reference log. Checks:
-- `CaCO3/`, first line of `sim.log` (total energy, last column), Apple M-series, commit a15a7d1: −21524.7406 on 1 rank. Other rank counts should agree within about 0.005 kcal/mol (rank counts differed by up to 0.002 on the earlier `benchmark/` inputs; this was not re-measured here). `CaCO3/input.json` runs 2000 steps, as the LAMMPS input does.
+- `CaCO3/`, first line of `sim.config.log` (total energy, last column), Apple M-series, commit a15a7d1: −21524.7406 on 1 rank. Other rank counts should agree within about 0.005 kcal/mol (rank counts differed by up to 0.002 on the earlier `benchmark/` inputs; this was not re-measured here). `CaCO3/input.json` runs 2000 steps, as the LAMMPS input does.
 - The vector pair kernels differ from the scalar code by about 0.016 kcal/mol in this number (scalar: −21524.7251). That agreement is partly a cancellation of errors; see `docs/PAIR_KERNEL_ACCURACY_NOTES.md`.
 - Trajectories diverge after the first steps (Lyapunov chaos) — check energy conservation, not trajectory identity.
 
@@ -237,7 +238,7 @@ The MDF taper applies a smooth polynomial to zero the potential between `r_mdf` 
 ### Energy splitting for bonded interactions
 For bonds/angles spanning MPI boundaries, energy is divided by the number of local atoms in the interaction (`u/2` for bonds, `u/3` for angles) and each rank accumulates its share, avoiding per-interaction Allreduces.
 
-## sim.log column layout
+## Energy log (`sim.<config name>.log`) column layout
 
 ```
 step  bond  angle  dihedral  improper  pair  SPME  kinetic  total

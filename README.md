@@ -41,14 +41,15 @@ JSON_LIB = /opt/json-fortran/lib
 ## Run
 
 The program reads `input.json`, `config.json` and `forcefield.json` from the folder it is
-started in and appends the energies to `sim.log`.
+started in and writes the energies to `sim.config.log` (the log is named after the
+configuration file: `sim.<name>.log` for `<name>.json`).
 
 ```bash
 cd examples/CaCO3
 mpirun -n 4 ../../bin/simulate
 ```
 
-Each line of `sim.log` holds the step number and, in kcal/mol, the bond, angle, dihedral,
+Each line of the log holds the step number and, in kcal/mol, the bond, angle, dihedral,
 improper, pair and reciprocal-space energies, the kinetic energy and the total.
 
 ## Examples
@@ -63,11 +64,11 @@ Each folder also has a `lammps/` subfolder with the equivalent LAMMPS input, for
 
 ## Converting a LAMMPS set-up
 
-`utils/lammps2config.py` writes `config.json` and `forcefield.json` from a LAMMPS input
-file and the data file it reads:
+`utils/lammps2mtk.py` writes `input.json`, `forcefield.json` and `config.json` into the
+current folder from a LAMMPS input file and the data file it reads:
 
 ```bash
-utils/lammps2config.py lammps/in.lmp config.json
+utils/lammps2mtk.py lammps/in.lmp
 ```
 
 It asks for a name for each atom type. The supported styles and the conditions on the
