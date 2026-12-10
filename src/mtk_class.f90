@@ -403,6 +403,8 @@ module mtk_class
   !** Print Log file
   integer, private  :: PrintFrequency
   logical, private  :: PrintLog=.true.
+  !** energy log: sim.<name>.log for the configuration file <name>.json (set in read_input)
+  character(len=:), allocatable, private :: LogFile
 
   !** MPI variables
   integer, private :: myrank, nprocs

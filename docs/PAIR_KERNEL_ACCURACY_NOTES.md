@@ -85,7 +85,7 @@ digits, and energy and force are exactly zero beyond 9 Å.
 ### Whole system: step-0 total energy
 
 Inputs of the former `benchmark/` folder (6050 atoms; see the note on inputs above), 1 rank,
-last column of the first line of `sim.log`. That column is the total energy, kinetic part
+last column of the first line of `sim.log` (now `sim.config.log`). That column is the total energy, kinetic part
 included; the kinetic energy is the same in all builds, so the differences are differences
 of the pair energy.
 "Scalar" is a build with the vector loops switched off, so every pair goes through
@@ -182,7 +182,7 @@ git checkout src/forces_avx.c && make
 ```
 
 Run the `CaCO3/` inputs with `"Number of timesteps": 0` on 1 rank and read the last column
-of the first line of `sim.log`. It should be close to −21524.7251 (the NEON machine's scalar
+of the first line of `sim.config.log`. It should be close to −21524.7251 (the NEON machine's scalar
 value for these inputs; the libm functions differ slightly between machines).
 
 ### 2. Original x86 build

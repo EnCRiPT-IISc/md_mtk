@@ -79,7 +79,7 @@ contains
     if(mtk%kspace)call mtk%compute_forces_spme4
 
     if(PrintLog)then
-      open(newunit=sim_unit,file='sim.log',action='write')
+      open(newunit=sim_unit,file=LogFile,action='write')
       !** Potential Energy
       call MPI_Allreduce(mtk%ePot(1:5), pe(1:5),5, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
       pe(6)=mtk%ePot(6)
@@ -121,6 +121,14 @@ contains
     tag="Config file"
     call jCore%get(p0,tag,config_file,is_found)
     if(.not. is_found)call InputFileError(tag,input_file)
+    !** the log file is named after the configuration file, without its folder and
+    !** without the extension .json; it is written in the folder of the run
+    i=index(config_file,'/',back=.true.)+1
+    j=len_trim(config_file)
+    if(j-i >= 5)then
+      if(config_file(j-4:j) == '.json')j=j-5
+    end if
+    LogFile='sim.'//config_file(i:j)//'.log'
 
     tag="Cutoff distance"
     call jCore%get(p0,tag,mtk%rcut,is_found)
@@ -173,6 +181,8 @@ contains
     tag="Print frequency"
     call jCore%get(p0,tag,PrintFrequency,is_found)
     if(.not. is_found)call InputFileError(tag,input_file)
+    !** a print frequency of zero switches the energy log off
+    if(PrintFrequency <= 0)PrintLog=.false.
 
     tag="Random number seed"
     call jCore%get(p0,tag,iseed,is_found)

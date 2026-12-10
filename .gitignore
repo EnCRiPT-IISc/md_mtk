@@ -10,4 +10,5 @@
 Makefile.local
 # run output
 sim.log
+sim.*.log
 .DS_Store

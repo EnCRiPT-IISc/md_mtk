@@ -34,7 +34,7 @@ contains
       dtsqh=dt**2/2._pr
       allocate(rx_old(nlocal), ry_old(nlocal), rz_old(nlocal))
 
-      open(newunit=sim_unit,file='sim.log',action='write',position='append')
+      if(PrintLog)open(newunit=sim_unit,file=LogFile,action='write',position='append')
       do iterno=1,NSteps
         do iter_r=1,respa_steps
           !** 1st part of velocity verlet
@@ -135,7 +135,9 @@ contains
         end do
 
         !** Print
-        if(PrintLog .and. mod(iterno,PrintFrequency) == 0)then
+        !** PrintLog is false when the print frequency is zero (read_input); max() keeps
+        !** mod() defined in that case, since .and. need not skip its second operand
+        if(PrintLog .and. mod(iterno,max(PrintFrequency,1)) == 0)then
           !** Potential Energy
           call MPI_Allreduce(ePot(1:5), pe(1:5),5, MPI_DOUBLE_PRECISION, MPI_SUM, CART_COMM, ierr)
           pe(6)=ePot(6)
@@ -150,7 +152,7 @@ contains
           end if
         end if
       end do
-      close(sim_unit)
+      if(PrintLog)close(sim_unit)
 
       deallocate(rx_old, ry_old, rz_old)
     end associate
