@@ -13,6 +13,8 @@ It can be run as a program or called as a library from your own driver.
 - Rigid three-site water (SETTLE)
 - A library interface (`md_mtk` module) for driving the simulation from another program,
   for example for hybrid Monte Carlo
+- Neighbors of every atom within a chosen radius, available to the driver for structural
+  analysis during a run (coordination numbers, Steinhardt order parameters)
 
 ## Requirements
 
@@ -101,6 +103,38 @@ mpifort -I ~/.local/include/md_mtk driver.f90 -L ~/.local/lib -lmd_mtk -Wl,-rpat
 ```
 
 `src/main.f90` is a longer example, and `src/md_mtk.f90` lists all the methods.
+
+### Neighbors for structural analysis
+
+`neighbors` returns, for every atom, the atoms within a radius and the vectors to them:
+
+```fortran
+integer, allocatable  :: first(:), list(:)
+real(pr), allocatable :: dx(:), dy(:), dz(:)
+
+call sys%neighbors(3.5_pr, first, list, dx, dy, dz)
+
+if(myrank == 0)then
+  do i = 1, sys%natoms()
+    do k = first(i), first(i+1)-1
+      ! list(k) is a neighbor of atom i; (dx(k), dy(k), dz(k)) points from i to it
+    end do
+  end do
+end if
+```
+
+- The arrays are allocated by the routine and filled on rank 0 only. Atoms are numbered as
+  in the configuration file.
+- The list is full (each pair appears for both atoms) and includes bonded partners.
+- The radius (in Å) must not exceed the pair cutoff, which `sys%cutoff()` returns.
+- `center_type` and `neighbor_type` restrict the central atoms and the neighbors to some
+  atom types. Each is one type number or an array of them; the numbers are positions in
+  the `"Atom type"` list of `forcefield.json`. Atoms of other types get an empty list.
+
+```fortran
+! Na and Cl neighbors of each Na and Cl, with Na and Cl the type numbers of the two ions
+call sys%neighbors(6.0_pr, first, list, dx, dy, dz, center_type=[Na,Cl], neighbor_type=[Na,Cl])
+```
 
 ## Layout
 
