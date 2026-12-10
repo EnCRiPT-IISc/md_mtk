@@ -35,7 +35,8 @@ module mtk_class
     real(pr) :: boxinv, boxh
     real(pr) :: vol, density
     !** cutoff radius
-    real(pr) :: rcut, rcutsq
+    real(pr), public :: rcut
+    real(pr) :: rcutsq
     !** Mie, Davenport, Fernanado (MDF) inner cutoff
     real(pr) :: r_mdf
     !** neighbor list skin
@@ -53,6 +54,7 @@ module mtk_class
     procedure :: scatter_velocities
     procedure :: scatter_positions
     procedure :: gather_positions
+    procedure :: gather_neighbors
     procedure :: constrain_velocities
     procedure :: get_energy
     procedure :: init_snapshot
@@ -256,6 +258,14 @@ module mtk_class
       real(pr), dimension(:), intent(out), allocatable :: rx_g, ry_g, rz_g
     end subroutine gather_positions
 
+    module subroutine gather_neighbors(mtk,rmax,cmask,nmask,first,list,dx,dy,dz)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), intent(in) :: rmax
+      logical, dimension(:), intent(in) :: cmask, nmask
+      integer, dimension(:), intent(out), allocatable :: first, list
+      real(pr), dimension(:), intent(out), allocatable :: dx, dy, dz
+    end subroutine gather_neighbors
+
     !----------------------------------------------------------------------------------------------------
     ! settle.f90
     !----------------------------------------------------------------------------------------------------
@@ -375,6 +385,7 @@ module mtk_class
   !** build_bonded_list and Initialize_spme4 take no object and are called directly.
   private :: mtk_init, read_input, read_config, write_config, nve_run, get_energy
   private :: generate_velocities, zero_linear_momentum, scatter_velocities, gather_positions
+  private :: gather_neighbors
   private :: scatter_positions
   private :: compute_kinetic_energy, init_snapshot, save_snapshot, restore_snapshot
   private :: setup_mpi_domain, distribute_particles, ghost_exchange, migrate_particles

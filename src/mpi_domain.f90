@@ -897,6 +897,150 @@ contains
   end subroutine gather_positions
 
   !---------------------------------------------------------------------------
+  !** All neighbors of every atom within the distance rmax, for analysis in a driver
+  !** (not used by the forces). Unlike the pair lists this is a full list (j is listed
+  !** for i and i for j), it includes bonded partners, and it does not depend on the
+  !** pair styles.
+  !**   cmask, nmask : one flag per atom type; only central atoms of the types set in
+  !**                  cmask and neighbors of the types set in nmask
+  !** Result on rank 0, indexed by global atom ID: the neighbors of atom i are
+  !** list(first(i):first(i+1)-1), and (dx,dy,dz) of the same index is the vector from
+  !** atom i to that neighbor (nearest image). On the other ranks the list is empty.
+  !**
+  !** Each rank searches around its local atoms among its local and ghost atoms, whose
+  !** positions already hold the right periodic image. The ghost shell is complete up
+  !** to the cutoff of the pair forces, so rmax must not exceed it (the caller checks).
+  module subroutine gather_neighbors(mtk,rmax,cmask,nmask,first,list,dx,dy,dz)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), intent(in) :: rmax
+    logical, dimension(:), intent(in) :: cmask, nmask
+    integer, dimension(:), intent(out), allocatable :: first, list
+    real(pr), dimension(:), intent(out), allocatable :: dx, dy, dz
+
+    integer :: ntot, nc(3), c(3), i, j, k, d, n, pass, ix, iy, iz, cell, r, ierr, id, src
+    integer :: mytotal
+    real(pr) :: lo(3), w(3), ext, rsq, x, y, z, ddx, ddy, ddz
+    integer, dimension(:), allocatable :: head, next, cnt, nb_id
+    integer, dimension(:), allocatable :: recv_n, displs, recv_id, recv_cnt, tot_r, displs_t, recv_nb, start
+    real(pr), dimension(:), allocatable :: nb_x, nb_y, nb_z, recv_x, recv_y, recv_z
+
+    associate(nlocal=>mtk%nlocal, rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, natoms=>mtk%NumberOfAtoms)
+      ntot=nlocal+mtk%nghosts
+      rsq=rmax**2
+
+      !** cells of edge >= rmax over the bounding box of the local and ghost atoms
+      nc=1
+      w=1._pr
+      lo=0._pr
+      if(ntot > 0)then
+        lo=(/minval(rx(1:ntot)),minval(ry(1:ntot)),minval(rz(1:ntot))/)
+        do d=1,3
+          select case(d)
+          case(1); ext=maxval(rx(1:ntot))-lo(1)
+          case(2); ext=maxval(ry(1:ntot))-lo(2)
+          case(3); ext=maxval(rz(1:ntot))-lo(3)
+          end select
+          nc(d)=max(1,min(int(ext/rmax),128))
+          w(d)=max(ext,tiny(1._pr))/real(nc(d),pr)
+        end do
+      end if
+      allocate(head(nc(1)*nc(2)*nc(3)), next(max(ntot,1)))
+      head=0
+      do j=1,ntot
+        if(.not. nmask(mtk%AtomType(mtk%AtomId(j))))cycle
+        c(1)=min(int((rx(j)-lo(1))/w(1)),nc(1)-1)
+        c(2)=min(int((ry(j)-lo(2))/w(2)),nc(2)-1)
+        c(3)=min(int((rz(j)-lo(3))/w(3)),nc(3)-1)
+        cell=1+c(1)+nc(1)*(c(2)+nc(2)*c(3))
+        next(j)=head(cell)
+        head(cell)=j
+      end do
+
+      !** pass 1 counts the neighbors of each local atom, pass 2 stores them
+      allocate(cnt(max(nlocal,1)))
+      do pass=1,2
+        n=0
+        do i=1,nlocal
+          if(pass == 1)cnt(i)=0
+          if(.not. cmask(mtk%AtomType(mtk%AtomId(i))))cycle
+          x=rx(i); y=ry(i); z=rz(i)
+          c(1)=min(int((x-lo(1))/w(1)),nc(1)-1)
+          c(2)=min(int((y-lo(2))/w(2)),nc(2)-1)
+          c(3)=min(int((z-lo(3))/w(3)),nc(3)-1)
+          do iz=max(c(3)-1,0),min(c(3)+1,nc(3)-1)
+            do iy=max(c(2)-1,0),min(c(2)+1,nc(2)-1)
+              do ix=max(c(1)-1,0),min(c(1)+1,nc(1)-1)
+                j=head(1+ix+nc(1)*(iy+nc(2)*iz))
+                do while(j /= 0)
+                  if(j /= i)then
+                    ddx=rx(j)-x; ddy=ry(j)-y; ddz=rz(j)-z
+                    if(ddx*ddx+ddy*ddy+ddz*ddz < rsq)then
+                      n=n+1
+                      if(pass == 1)then
+                        cnt(i)=cnt(i)+1
+                      else
+                        nb_id(n)=mtk%AtomId(j)
+                        nb_x(n)=ddx; nb_y(n)=ddy; nb_z(n)=ddz
+                      end if
+                    end if
+                  end if
+                  j=next(j)
+                end do
+              end do
+            end do
+          end do
+        end do
+        if(pass == 1)allocate(nb_id(max(n,1)), nb_x(max(n,1)), nb_y(max(n,1)), nb_z(max(n,1)))
+      end do
+      mytotal=n
+
+      !** to rank 0: the ID and the number of neighbors of each local atom, then the lists
+      allocate(recv_n(0:nprocs-1), displs(0:nprocs-1), tot_r(0:nprocs-1), displs_t(0:nprocs-1))
+      allocate(recv_id(natoms), recv_cnt(natoms))
+      call mpi_gather(nlocal,1,MPI_INTEGER,recv_n,1,MPI_INTEGER,0,CART_COMM,ierr)
+      call mpi_gather(mytotal,1,MPI_INTEGER,tot_r,1,MPI_INTEGER,0,CART_COMM,ierr)
+      displs=0
+      displs_t=0
+      n=0
+      if(myrank == 0)then
+        do r=1,nprocs-1
+          displs(r)=displs(r-1)+recv_n(r-1)
+          displs_t(r)=displs_t(r-1)+tot_r(r-1)
+        end do
+        n=sum(tot_r)
+      end if
+      allocate(recv_nb(max(n,1)), recv_x(max(n,1)), recv_y(max(n,1)), recv_z(max(n,1)))
+      call mpi_gatherv(mtk%AtomId,nlocal,MPI_INTEGER,recv_id,recv_n,displs,MPI_INTEGER,0,CART_COMM,ierr)
+      call mpi_gatherv(cnt,nlocal,MPI_INTEGER,recv_cnt,recv_n,displs,MPI_INTEGER,0,CART_COMM,ierr)
+      call mpi_gatherv(nb_id,mytotal,MPI_INTEGER,recv_nb,tot_r,displs_t,MPI_INTEGER,0,CART_COMM,ierr)
+      call mpi_gatherv(nb_x,mytotal,MPI_REAL,recv_x,tot_r,displs_t,MPI_REAL,0,CART_COMM,ierr)
+      call mpi_gatherv(nb_y,mytotal,MPI_REAL,recv_y,tot_r,displs_t,MPI_REAL,0,CART_COMM,ierr)
+      call mpi_gatherv(nb_z,mytotal,MPI_REAL,recv_z,tot_r,displs_t,MPI_REAL,0,CART_COMM,ierr)
+
+      !** on rank 0: order by atom ID
+      allocate(first(natoms+1), list(n), dx(n), dy(n), dz(n))
+      first=1
+      if(myrank == 0)then
+        allocate(start(natoms))
+        src=1
+        do i=1,natoms
+          start(recv_id(i))=src
+          first(recv_id(i)+1)=recv_cnt(i)
+          src=src+recv_cnt(i)
+        end do
+        do id=1,natoms
+          k=first(id+1)
+          first(id+1)=first(id)+k
+          list(first(id):first(id+1)-1)=recv_nb(start(id):start(id)+k-1)
+          dx(first(id):first(id+1)-1)=recv_x(start(id):start(id)+k-1)
+          dy(first(id):first(id+1)-1)=recv_y(start(id):start(id)+k-1)
+          dz(first(id):first(id+1)-1)=recv_z(start(id):start(id)+k-1)
+        end do
+      end if
+    end associate
+  end subroutine gather_neighbors
+
+  !---------------------------------------------------------------------------
   subroutine finalize_mpi()
     integer :: ierr
     call mpi_finalize(ierr)

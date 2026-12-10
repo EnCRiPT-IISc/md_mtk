@@ -24,7 +24,7 @@ module md_mtk
   private :: MPI_Comm
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
   private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length
-  private :: md_random_number, md_atoms
+  private :: md_random_number, md_atoms, md_neighbors, md_cutoff
 
   !** the same constants as in the module consts: PR is the kind of positions and
   !** velocities, DP the kind of energies
@@ -43,6 +43,8 @@ module md_mtk
     procedure :: positions      => md_positions
     procedure :: set_positions  => md_set_positions
     procedure :: atoms          => md_atoms
+    procedure :: neighbors      => md_neighbors
+    procedure :: cutoff         => md_cutoff
     procedure :: write_config   => md_write_config
     procedure :: natoms         => md_natoms
     procedure :: natom_types    => md_natom_types
@@ -125,6 +127,37 @@ module md_mtk
       class(md_system), intent(in) :: sys
       integer, dimension(:), intent(out) :: ids, types
     end subroutine md_atoms
+
+    !** Neighbors of every atom within the distance rmax (A), for structural analysis
+    !** in the driver: coordination numbers, Steinhardt order parameters, ...
+    !** The arrays are allocated by the routine and filled on rank 0 only (on the other
+    !** ranks every atom has zero neighbors). They are indexed by atom ID, like the
+    !** arrays of positions:
+    !**   first(i) .. first(i+1)-1   the entries of atom i; first has natoms()+1 elements
+    !**   list(k)                    ID of the neighbor
+    !**   dx(k), dy(k), dz(k)        vector from atom i to that neighbor (nearest image)
+    !** The list is full: if j is a neighbor of i, i is a neighbor of j. Bonded partners
+    !** are included; the list depends only on distances, not on the force field.
+    !** center_type, neighbor_type: list only atoms of the types in center_type, and as
+    !** their neighbors only atoms of the types in neighbor_type; atoms of other types
+    !** then have zero neighbors. Each is one type number (1 .. natom_types()) or a
+    !** rank-1 array of them, e.g. center_type=1 or center_type=[1,3]. Without them all
+    !** types are taken.
+    !** rmax must not exceed the pair cutoff (cutoff()): beyond it the ranks do not
+    !** hold all the atoms needed.
+    module subroutine md_neighbors(sys,rmax,first,list,dx,dy,dz,center_type,neighbor_type)
+      class(md_system), intent(inout) :: sys
+      real(pr), intent(in) :: rmax
+      integer, dimension(:), intent(out), allocatable :: first, list
+      real(pr), dimension(:), intent(out), allocatable :: dx, dy, dz
+      integer, intent(in), optional :: center_type(..), neighbor_type(..)
+    end subroutine md_neighbors
+
+    !** Cutoff distance of the pair forces (A), the largest rmax neighbors accepts
+    module function md_cutoff(sys) result(rcut)
+      class(md_system), intent(in) :: sys
+      real(pr) :: rcut
+    end function md_cutoff
 
     !** Writes the configuration (default file name: as chosen by the library).
     module subroutine md_write_config(sys,filename)
@@ -309,6 +342,62 @@ contains
     ids(1:n)=mtk%AtomId_g(1:n)
     types(1:n)=mtk%AtomType(1:n)
   end subroutine md_atoms
+
+  module subroutine md_neighbors(sys,rmax,first,list,dx,dy,dz,center_type,neighbor_type)
+    class(md_system), intent(inout) :: sys
+    real(pr), intent(in) :: rmax
+    integer, dimension(:), intent(out), allocatable :: first, list
+    real(pr), dimension(:), intent(out), allocatable :: dx, dy, dz
+    integer, intent(in), optional :: center_type(..), neighbor_type(..)
+    logical :: cmask(NumberOfAtomTypes), nmask(NumberOfAtomTypes), ok
+    call stop_with(sys,'neighbors')
+    if(rmax <= 0._pr .or. rmax > mtk%rcut) &
+      call stop_with(sys,'neighbors','rmax must be positive and not larger than the pair cutoff')
+    ok=.true.
+    call type_mask(center_type,cmask,ok)
+    call type_mask(neighbor_type,nmask,ok)
+    if(.not. ok)call stop_with(sys,'neighbors', &
+      'center_type and neighbor_type must be type numbers between 1 and natom_types(), or rank-1 arrays of them')
+    call mtk%gather_neighbors(rmax,cmask,nmask,first,list,dx,dy,dz)
+  contains
+    !** mask(t) is true for the types named in types (a scalar or a rank-1 array);
+    !** all true if types is absent. ok is set to false for a type out of range.
+    subroutine type_mask(types,mask,ok)
+      integer, intent(in), optional :: types(..)
+      logical, dimension(:), intent(out) :: mask
+      logical, intent(inout) :: ok
+      integer :: k
+      if(.not. present(types))then
+        mask=.true.
+        return
+      end if
+      mask=.false.
+      select rank(types)
+      rank(0)
+        if(types < 1 .or. types > size(mask))then
+          ok=.false.
+        else
+          mask(types)=.true.
+        end if
+      rank(1)
+        !** whole-array expressions only: gfortran 15 gives an assumed-rank dummy a
+        !** lower bound of 0 for some actual arguments, so types(k) is not safe
+        if(any(types < 1 .or. types > size(mask)))ok=.false.
+        do k=1,size(mask)
+          mask(k)=any(types == k)
+        end do
+      rank default
+        ok=.false.
+      end select
+    end subroutine type_mask
+  end subroutine md_neighbors
+
+  module function md_cutoff(sys) result(rcut)
+    class(md_system), intent(in) :: sys
+    real(pr) :: rcut
+    call stop_with(sys,'cutoff')
+    rcut=mtk%rcut
+  end function md_cutoff
 
   module subroutine md_write_config(sys,filename)
     class(md_system), intent(inout) :: sys
