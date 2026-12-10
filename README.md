@@ -102,7 +102,8 @@ end program driver
 mpifort -I ~/.local/include/md_mtk driver.f90 -L ~/.local/lib -lmd_mtk -Wl,-rpath,$HOME/.local/lib
 ```
 
-`src/main.f90` is a longer example, and `src/md_mtk.f90` lists all the methods.
+`src/main.f90` is a longer example, and `src/md_mtk.f90` lists all the methods. Further
+example drivers are in `driver/`.
 
 ### Neighbors for structural analysis
 
@@ -136,6 +137,10 @@ end if
 call sys%neighbors(6.0_pr, first, list, dx, dy, dz, center_type=[Na,Cl], neighbor_type=[Na,Cl])
 ```
 
+`driver/q6_driver.f90` is a complete driver built on this routine. It runs MD in blocks and
+computes the Steinhardt q6 order parameter after each block; the q6 calculation itself
+(`compute_q6`) is still a placeholder.
+
 ## Layout
 
 | Folder | Contents |
@@ -143,6 +148,7 @@ call sys%neighbors(6.0_pr, first, list, dx, dy, dz, center_type=[Na,Cl], neighbo
 | `src/` | Source code |
 | `build/` | Makefile; object files after a build |
 | `examples/` | Input files for the three systems above |
+| `driver/` | Example drivers that use the library |
 | `utils/` | Conversion script |
 | `tests/` | Test of the rigid-water routines (`make test_settle`) |
 | `docs/` | Development notes |

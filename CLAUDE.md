@@ -14,6 +14,7 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 | `include/` | `md_mtk.mod`, the only module file a driver needs (generated) |
 | `tests/` | `test_settle.f90` |
 | `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`: input files and the matching LAMMPS inputs |
+| `driver/` | Example drivers that use the library. `q6_driver.f90`: MD in blocks, `sys%neighbors` after each block, mean Steinhardt q6 to `q6.dat`; its `compute_q6` is a placeholder that returns zeros. Not built by the `Makefile`; the build command is in the file's header |
 | `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; details in the script's header) |
 | `docs/` | Notes and plans from earlier work |
 
