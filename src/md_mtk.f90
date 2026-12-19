@@ -24,7 +24,7 @@ module md_mtk
   private :: MPI_Comm
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
   private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length
-  private :: md_random_number, md_atoms, md_neighbors, md_cutoff
+  private :: md_random_number, md_atoms, md_neighbors, md_cutoff, md_type_name, md_type_index
 
   !** the same constants as in the module consts: PR is the kind of positions and
   !** velocities, DP the kind of energies
@@ -48,6 +48,8 @@ module md_mtk
     procedure :: write_config   => md_write_config
     procedure :: natoms         => md_natoms
     procedure :: natom_types    => md_natom_types
+    procedure :: type_name      => md_type_name
+    procedure :: type_index     => md_type_index
     procedure :: box_length     => md_box_length
     procedure :: random_number  => md_random_number
   end type md_system
@@ -176,6 +178,23 @@ module md_mtk
       integer :: n
     end function md_natom_types
 
+    !** Name of atom type itype (1 .. natom_types()), as given in "Atom type" of the
+    !** force-field file, without trailing blanks. Available on all ranks.
+    module function md_type_name(sys,itype) result(name)
+      class(md_system), intent(in) :: sys
+      integer, intent(in) :: itype
+      character(len=:), allocatable :: name
+    end function md_type_name
+
+    !** Number of the atom type called name (the inverse of type_name); 0 if the force
+    !** field has no type of that name. The comparison is case-sensitive and ignores
+    !** leading and trailing blanks.
+    module function md_type_index(sys,name) result(itype)
+      class(md_system), intent(in) :: sys
+      character(len=*), intent(in) :: name
+      integer :: itype
+    end function md_type_index
+
     !** Edge of the cubic box
     module function md_box_length(sys) result(box)
       class(md_system), intent(in) :: sys
@@ -198,7 +217,7 @@ submodule(md_mtk) md_mtk_impl
   !** report a clash
   use mpi_f08, only: MPI_Comm_rank, MPI_Abort
   !** the constants come from the parent module (consts.inc)
-  use forcefield, only: NumberOfAtomTypes
+  use forcefield, only: NumberOfAtomTypes, ff_name=>Name
   use random, only: RandomNumber
   !** renamed: Fortran is not case sensitive, and md_new_velocities has a dummy
   !** argument called temperature
@@ -419,6 +438,31 @@ contains
     call stop_with(sys,'natom_types')
     n=NumberOfAtomTypes
   end function md_natom_types
+
+  module function md_type_name(sys,itype) result(name)
+    class(md_system), intent(in) :: sys
+    integer, intent(in) :: itype
+    character(len=:), allocatable :: name
+    call stop_with(sys,'type_name')
+    if(itype < 1 .or. itype > NumberOfAtomTypes) &
+      call stop_with(sys,'type_name','itype must be between 1 and natom_types()')
+    name=trim(adjustl(ff_name(itype)))
+  end function md_type_name
+
+  module function md_type_index(sys,name) result(itype)
+    class(md_system), intent(in) :: sys
+    character(len=*), intent(in) :: name
+    integer :: itype
+    integer :: k
+    call stop_with(sys,'type_index')
+    itype=0
+    do k=1,NumberOfAtomTypes
+      if(trim(adjustl(ff_name(k))) == trim(adjustl(name)))then
+        itype=k
+        exit
+      end if
+    end do
+  end function md_type_index
 
   module function md_box_length(sys) result(box)
     class(md_system), intent(in) :: sys
