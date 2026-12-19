@@ -10,8 +10,8 @@
 ! It returns q6 = 0 for every atom; the spherical-harmonics sum is still to
 ! be written. Its header describes the arrays it receives.
 !
-! Settings (atom type, neighbor radius, number and length of the blocks) are
-! the parameters at the top of the program. The program reads input.json,
+! Settings (name of the atom type, neighbor radius, number and length of the
+! blocks) are the parameters at the top of the program. The program reads input.json,
 ! config.json and forcefield.json from the folder it is started in.
 !
 ! Build, after "make install" of the library:
@@ -26,19 +26,27 @@ program q6_driver
   !** settings
   integer,  parameter :: nblocks = 20          ! number of q6 evaluations
   integer,  parameter :: nsteps  = 100         ! MD steps between evaluations
-  integer,  parameter :: itype   = 1           ! atom type analysed: position in "Atom type" of forcefield.json
+  character(len=*), parameter :: atom_name = 'O'   ! atom type analysed: its "Name" in forcefield.json
   real(pr), parameter :: rmax    = 3.5_pr      ! neighbor radius (A), first minimum of g(r)
 
   type(md_system) :: sys
   integer, allocatable  :: first(:), list(:)
   real(pr), allocatable :: dx(:), dy(:), dz(:)
   real(dp), allocatable :: q6(:)
-  integer :: ierr, myrank, natoms, iblock, ncenter, q6_unit
+  integer :: ierr, myrank, natoms, iblock, ncenter, q6_unit, itype
   real(dp) :: q6_mean
 
   call mpi_init(ierr)
   call mpi_comm_rank(MPI_COMM_WORLD, myrank, ierr)
   call sys%init('input.json', MPI_COMM_WORLD)
+
+  !** type number of the atoms to analyse
+  itype = sys%type_index(atom_name)
+  if(itype == 0)then
+    if(myrank == 0)print *, 'no atom type named ', atom_name, ' in the force field'
+    call mpi_finalize(ierr)
+    stop
+  end if
 
   natoms = sys%natoms()
   allocate(q6(natoms))

@@ -129,11 +129,14 @@ end if
 - The list is full (each pair appears for both atoms) and includes bonded partners.
 - The radius (in Å) must not exceed the pair cutoff, which `sys%cutoff()` returns.
 - `center_type` and `neighbor_type` restrict the central atoms and the neighbors to some
-  atom types. Each is one type number or an array of them; the numbers are positions in
-  the `"Atom type"` list of `forcefield.json`. Atoms of other types get an empty list.
+  atom types. Each is one type number or an array of them. `sys%type_index(name)` gives
+  the number of the type with that `"Name"` in `forcefield.json` (0 if there is none), and
+  `sys%type_name(itype)` the name of a type. Atoms of other types get an empty list.
 
 ```fortran
-! Na and Cl neighbors of each Na and Cl, with Na and Cl the type numbers of the two ions
+! Na and Cl neighbors of each Na and Cl
+Na = sys%type_index('Na')
+Cl = sys%type_index('Cl')
 call sys%neighbors(6.0_pr, first, list, dx, dy, dz, center_type=[Na,Cl], neighbor_type=[Na,Cl])
 ```
 
