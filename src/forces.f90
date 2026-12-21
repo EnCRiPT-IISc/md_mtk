@@ -1043,6 +1043,64 @@ contains
   end subroutine forces_buck_mdf
 
   !=============================================================================================
+  !** sw2: the two-body Stillinger-Weber term of the mW form for pairs without a three-body
+  !** term (mW water with methane, methane with methane):
+  !**   phi2 = A eps [B (sigma/r)^4 - 1] exp(sigma/(r - a sigma))
+  !** with A, B and a of MW and eps, sigma of the pair of types. list_sw2 is a half list
+  !** like those of the C kernels: each pair is listed once, both atoms get their force,
+  !** and the entries of ghosts in pair_ax/ay/az go back to their owners in
+  !** ghost_force_reverse. Double precision.
+  subroutine forces_sw2(mtk)
+    type(mtk_object), intent(inout) :: mtk
+
+    integer :: i, j, k, type1, type2
+    real(dp) :: xi, yi, zi, ddx, ddy, ddz, rsq, r, rinv, rc, eps, sig, sr4, ex, u, dudr, e2, minv1, f
+
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
+      ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+
+      e2=0._dp
+      do i=1,nlocal
+        if(nlist%Total_sw2(i) == 0)cycle
+        xi=real(rx(i),dp); yi=real(ry(i),dp); zi=real(rz(i),dp)
+        type1=AtomType(AtomId(i))
+        minv1=real(MassInv(type1),dp)
+        do k=1,nlist%Total_sw2(i)
+          j=nlist%list_sw2(k,i)
+          type2=AtomType(AtomId(j))
+          sig=sqrt(real(PairPotential%sigmasq(type1,type2),dp))
+          rc=MW%a*sig
+          ddx=real(rx(j),dp)-xi
+          ddy=real(ry(j),dp)-yi
+          ddz=real(rz(j),dp)-zi
+          rsq=ddx**2+ddy**2+ddz**2
+          !** pairs closer than sigma/100 to the cutoff are left out, as in forces_mw
+          if(rsq >= (rc-0.01_dp*sig)**2)cycle
+          r=sqrt(rsq)
+          rinv=1._dp/r
+          eps=real(PairPotential%epsilon(type1,type2),dp)
+          sr4=(sig*rinv)**4
+          ex=exp(sig/(r-rc))
+          u=MW%A2*eps*(MW%B2*sr4-1._dp)*ex
+          e2=e2+u
+          dudr=-4._dp*MW%A2*eps*MW%B2*sr4*rinv*ex-u*sig/(r-rc)**2
+          !** force on j is -dudr along the unit vector from i to j, on i the opposite
+          f=dudr*rinv
+          pair_ax(i)=pair_ax(i)+f*ddx*minv1
+          pair_ay(i)=pair_ay(i)+f*ddy*minv1
+          pair_az(i)=pair_az(i)+f*ddz*minv1
+          f=f*real(MassInv(type2),dp)
+          pair_ax(j)=pair_ax(j)-f*ddx
+          pair_ay(j)=pair_ay(j)-f*ddy
+          pair_az(j)=pair_az(j)-f*ddz
+        end do
+      end do
+      ePot=ePot+e2
+    end associate
+
+  end subroutine forces_sw2
+
+  !=============================================================================================
   !** mW water: two-body and three-body Stillinger-Weber terms (parameters in MW of the
   !** module forcefield). list_mw is a full list: all mw neighbors of each local atom.
   !**  - phi3 is computed by the rank that owns the central atom, for every pair of its
@@ -1198,7 +1256,8 @@ contains
       !** own the atoms, and the local part is copied to column 5 of the accelerations.
       kernels=any(PairPotential%pair_style == 'lj') .or. any(PairPotential%pair_style == 'lj/mdf') .or. &
         any(PairPotential%pair_style == 'buck') .or. any(PairPotential%pair_style == 'buck/mdf') .or. &
-        any(PairPotential%pair_style == 'coul') .or. MW%used
+        any(PairPotential%pair_style == 'coul') .or. MW%used .or. &
+        any(PairPotential%pair_style == 'sw2')
       if(kernels)then
         if(.not. allocated(pair_ax))allocate(pair_ax(size(rx)), pair_ay(size(rx)), pair_az(size(rx)))
         ntot=nlocal+mtk%nghosts
@@ -1255,6 +1314,9 @@ contains
           AtomType, AtomId, nlocal, &
           PairPotential%q1q2, MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
+
+      !** sw2 (Fortran, two-body Stillinger-Weber term)
+      if(any(PairPotential%pair_style == 'sw2'))call forces_sw2(mtk)
 
       !** mw (Fortran, two-body and three-body terms)
       if(MW%used)call forces_mw(mtk)

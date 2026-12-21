@@ -122,8 +122,8 @@ module mtk_class
     real(pr), allocatable :: cx(:), cy(:), cz(:)
 
     real(pr) :: neigh_skin, rskin, rskinsq
-    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_mw
-    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_mw
+    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_mw,Total_sw2
+    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_mw,list_sw2
     real(pr), dimension(:), allocatable :: dx,dy,dz
 
     !** Pairs excluded from the neighbor lists (1-2, 1-3 and 1-4 bonded partners), by

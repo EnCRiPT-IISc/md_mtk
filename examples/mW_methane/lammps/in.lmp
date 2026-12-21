@@ -1,0 +1,36 @@
+# mW water with united-atom methane (M): 1900 mW and 100 M particles.
+# Counterpart of ../input.json and ../forcefield.json; data.lmp holds the atoms of
+# ../config.json, a configuration equilibrated with LAMMPS at 298.15 K (200 ps at
+# 1 atm, then 50 ps at the mean box length of that run).
+# Water-water has the full mW potential; water-methane and methane-methane have the
+# two-body term only (lambda = 0 in mW_methane.sw).
+
+units real
+boundary p p p
+
+atom_style atomic
+
+read_data data.lmp
+
+pair_style sw
+pair_coeff * * mW_methane.sw mW M
+
+neighbor 2.0 bin
+
+timestep 5.0
+
+variable TK equal 298.15
+
+velocity all create ${TK} 12345 dist gaussian
+
+fix NVE all nve
+
+thermo 1000
+thermo_style custom step temp ke pe etotal
+
+dump TRAJ all custom 1000 dump.lammpstrj id type element xu yu zu
+dump_modify TRAJ element mW M
+
+run 10000
+
+write_data data.eq.lmp

@@ -15,7 +15,7 @@ module forcefield
   integer :: NumberOfAtomTypes
   ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf, 5=coul
   integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4, PAIR_COUL=5
-  integer, parameter :: PAIR_MW=7
+  integer, parameter :: PAIR_SW2=6, PAIR_MW=7
 
   type :: pair_potential_object
     character(len=strlen), dimension(:,:), allocatable :: pair_style
@@ -50,6 +50,13 @@ module forcefield
     real(dp) :: rcut=1.8_dp*2.3925_dp        ! a*sigma
   end type mw_object
   type(mw_object) :: MW
+
+  !** sw2: the two-body term phi2 of the mW form alone (same A, B and a), with epsilon and
+  !** sigma of the pair in PairPotential%epsilon and %sigmasq. For pairs without a
+  !** three-body term, such as mW water with united-atom methane and methane with methane
+  !** (Jacobson and Molinero, J. Phys. Chem. B 114, 7302 (2010)).
+  !** SW2_rcut_max is the largest cutoff a*sigma of the sw2 pairs, 0 if there are none.
+  real(dp) :: SW2_rcut_max=0._dp
 
   !============================================================================================================
   !** bonded interaction
@@ -269,6 +276,18 @@ contains
       PairPotential%C(pair(2),pair(1))=C/TO_KCAL
     case ('coul')
       ! pure Coulomb — q1q2 already computed below; no extra parameters
+    case ('sw2')
+      call jCore%get(p,"sigma",sigma,is_found)
+      if(is_found)call jCore%get(p,"epsilon",epsilon,is_found)
+      if(.not. is_found)then
+        write(error_unit,'(a)')'pair_style sw2: "epsilon" and "sigma" are required'
+        stop
+      end if
+      PairPotential%sigmasq(pair(1),pair(2))=sigma**2
+      PairPotential%sigmasq(pair(2),pair(1))=sigma**2
+      PairPotential%epsilon(pair(1),pair(2))=epsilon/TO_KCAL
+      PairPotential%epsilon(pair(2),pair(1))=epsilon/TO_KCAL
+      SW2_rcut_max=max(SW2_rcut_max,MW%a*real(sigma,dp))
     case ('mw')
       !** mW water: optional epsilon (kcal/mol), sigma (A) and lambda; defaults in MW
       if(pair(1) /= pair(2))then
@@ -304,6 +323,8 @@ contains
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK_MDF
     case ('coul');     PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_COUL
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_COUL
+    case ('sw2');      PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_SW2
+                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_SW2
     case ('mw');       PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_MW
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_MW
     end select

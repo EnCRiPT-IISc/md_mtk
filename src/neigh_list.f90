@@ -2,7 +2,7 @@ submodule(mtk_class) neigh_list
   use, intrinsic :: iso_fortran_env, only: error_unit
   use mpi_f08, only: MPI_Allreduce, MPI_LOGICAL, MPI_LOR
   use consts, only: PI
-  use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_MW, MW
+  use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_SW2, PAIR_MW, MW
   implicit none
 
 contains
@@ -60,6 +60,12 @@ contains
         nlist%Total_coul=0
         nlist%list_coul=0
       end if
+      !** sw2
+      if(any(PairPotential%pair_style == 'sw2'))then
+        allocate(nlist%Total_sw2(local_n), nlist%list_sw2(max_buf,local_n))
+        nlist%Total_sw2=0
+        nlist%list_sw2=0
+      end if
       !** mw: a full list (see nlist_create), so twice the room of the half lists
       if(any(PairPotential%pair_style == 'mw'))then
         allocate(nlist%Total_mw(local_n), nlist%list_mw(2*max_buf,local_n))
@@ -111,10 +117,10 @@ contains
     integer :: atm, atm1, atm2
     integer :: nc, ncell_tot, c, row, ntot, id1, id2, ne, ptype, mw_buf, ierr
     real(pr) :: x1, y1, z1, lo, dmin, dz2, dyz2, xr, tol
-    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_mw
+    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
     real(pr) :: rxij, ryij, rzij, rijsq, rmwsq
     integer :: type1, type2
-    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul, has_mw
+    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul, has_sw2, has_mw
 
     !** compute style flags once — never change at runtime
     has_lj      = any(PairPotential%pair_style == 'lj')
@@ -122,6 +128,7 @@ contains
     has_buck     = any(PairPotential%pair_style == 'buck')
     has_buck_mdf = any(PairPotential%pair_style == 'buck/mdf')
     has_coul     = any(PairPotential%pair_style == 'coul')
+    has_sw2      = any(PairPotential%pair_style == 'sw2')
     has_mw       = any(PairPotential%pair_style == 'mw')
 
     associate( &
@@ -206,7 +213,7 @@ contains
         ne=nexcl(id1)
         type1=AtomType(id1)   !** hoist: constant for entire inner loop
 
-        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_mw=0
+        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_mw=0
         do iz=inz-2,inz+2
           dz2=0._pr
           if(iz /= inz)then
@@ -285,6 +292,9 @@ contains
                 case (PAIR_COUL)
                   k_coul=k_coul+1
                   nlist%list_coul(k_coul,atm1)=atm2
+                case (PAIR_SW2)
+                  k_sw2=k_sw2+1
+                  nlist%list_sw2(k_sw2,atm1)=atm2
                 end select
               end if
             end do
@@ -295,6 +305,7 @@ contains
         if(has_buck)    nlist%Total_buck(atm1)=k_buck
         if(has_buck_mdf)nlist%Total_buck_mdf(atm1)=k_buck_mdf
         if(has_coul)    nlist%Total_coul(atm1)=k_coul
+        if(has_sw2)     nlist%Total_sw2(atm1)=k_sw2
         if(has_mw)      nlist%Total_mw(atm1)=k_mw
         dx(atm1)=0._pr
         dy(atm1)=0._pr

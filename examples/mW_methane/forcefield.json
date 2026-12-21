@@ -1,0 +1,7 @@
+{
+"Atom type"       : [{"Name" : "mW", "Mass" : 18.015, "Charge" : 0.0},
+                     {"Name" : "M",  "Mass" : 16.04,  "Charge" : 0.0}],
+"Pair potential"  : [{"Pair": ["mW", "mW"], "pair_style": "mw",  "epsilon": 6.189, "sigma": 2.3925, "lambda": 23.15},
+                     {"Pair": ["mW", "M"],  "pair_style": "sw2", "epsilon": 0.180, "sigma": 4.00},
+                     {"Pair": ["M", "M"],   "pair_style": "sw2", "epsilon": 0.340, "sigma": 4.08}]
+}
