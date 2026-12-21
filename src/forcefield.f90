@@ -2,6 +2,7 @@ module forcefield
   use json_module, only: json_file, json_core, json_value
   use consts, only: pr, dp, TO_KCAL, K_COULOMB, PI, lstrlen, strlen
   use utils, only: InputFileError
+  use, intrinsic :: iso_fortran_env, only: error_unit
   implicit none
   public
   save
@@ -14,7 +15,7 @@ module forcefield
   integer :: NumberOfAtomTypes
   ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf, 5=coul
   integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4, PAIR_COUL=5
-  integer, parameter :: PAIR_SW2=6, PAIR_MW=7
+  integer, parameter :: PAIR_MW=7
 
   type :: pair_potential_object
     character(len=strlen), dimension(:,:), allocatable :: pair_style
@@ -27,6 +28,28 @@ module forcefield
     real(pr), dimension(:,:), allocatable :: q1q2
   end type pair_potential_object
   type(pair_potential_object) :: PairPotential
+
+  !** mW water (Molinero and Moore, J. Phys. Chem. B 113, 4008 (2009)): one particle per
+  !** molecule with the Stillinger-Weber potential
+  !**   phi2 = A eps [B (sigma/r)^4 - 1] exp(sigma/(r - a sigma))
+  !**   phi3 = lambda eps (cos(theta) - costheta0)^2 exp(gamma sigma/(r_ij - a sigma))
+  !**                                               exp(gamma sigma/(r_ik - a sigma))
+  !** epsilon, sigma and lambda can be set in the force-field file; the values here are
+  !** the defaults. One atom type only. epsilon is stored in the internal energy unit.
+  type :: mw_object
+    logical  :: used=.false.
+    integer  :: atype=0                      ! the atom type that interacts through mw
+    real(dp) :: epsilon=6.189_dp/TO_KCAL
+    real(dp) :: sigma=2.3925_dp
+    real(dp) :: lambda=23.15_dp
+    real(dp) :: gamma=1.2_dp
+    real(dp) :: a=1.8_dp
+    real(dp) :: costheta0=-1._dp/3._dp
+    real(dp) :: A2=7.049556277_dp            ! A of phi2
+    real(dp) :: B2=0.6022245584_dp           ! B of phi2
+    real(dp) :: rcut=1.8_dp*2.3925_dp        ! a*sigma
+  end type mw_object
+  type(mw_object) :: MW
 
   !============================================================================================================
   !** bonded interaction
@@ -220,13 +243,14 @@ contains
     logical :: is_found
     real(Kind=pr)   :: sigma,epsilon
     real(Kind=pr)   :: A, rho, C
+    real(dp)        :: val
     character(len=:), allocatable :: string
 
     call jCore%get(p,"pair_style",string,is_found)
     PairPotential%pair_style(pair(1),pair(2))=trim(string)
     PairPotential%pair_style(pair(2),pair(1))=trim(string)
     select case(trim(PairPotential%pair_style(pair(1),pair(2))))
-    case ('lj','lj/mdf','sw2')
+    case ('lj','lj/mdf')
       call jCore%get(p,"sigma",sigma,is_found)
       call jCore%get(p,"epsilon",epsilon,is_found)
       PairPotential%sigmasq(pair(1),pair(2))=sigma**2
@@ -246,7 +270,27 @@ contains
     case ('coul')
       ! pure Coulomb — q1q2 already computed below; no extra parameters
     case ('mw')
-      ! monoatomic water; parameters hard coded, no extra parameters
+      !** mW water: optional epsilon (kcal/mol), sigma (A) and lambda; defaults in MW
+      if(pair(1) /= pair(2))then
+        write(error_unit,'(a)')'pair_style mw: the two atoms of the pair must be of the same type'
+        stop
+      end if
+      if(MW%used)then
+        write(error_unit,'(a)')'pair_style mw: only one atom type can use it'
+        stop
+      end if
+      MW%used=.true.
+      MW%atype=pair(1)
+      call jCore%get(p,"epsilon",val,is_found)
+      if(is_found)MW%epsilon=val/TO_KCAL
+      call jCore%get(p,"sigma",val,is_found)
+      if(is_found)MW%sigma=val
+      call jCore%get(p,"lambda",val,is_found)
+      if(is_found)MW%lambda=val
+      MW%rcut=MW%a*MW%sigma
+    case default
+      write(error_unit,'(2a)')'unknown pair_style in the force-field file: ',trim(string)
+      stop
     end select
     !** integer type code for fast dispatch in nlist_create
     select case(trim(PairPotential%pair_style(pair(1),pair(2))))
@@ -260,8 +304,6 @@ contains
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_BUCK_MDF
     case ('coul');     PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_COUL
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_COUL
-    case ('sw2');      PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_SW2
-                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_SW2
     case ('mw');       PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_MW
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_MW
     end select

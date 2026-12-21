@@ -1,11 +1,11 @@
 submodule(mtk_class) initial
-  use, intrinsic :: iso_fortran_env, only: output_unit
+  use, intrinsic :: iso_fortran_env, only: output_unit, error_unit
   use mpi_f08, only: MPI_Allreduce, MPI_DOUBLE_PRECISION, MPI_SUM
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, TO_KCAL
   use random, only: SetRandomNumberSeed
   use utils, only: InputFileError
-  use forcefield, only: ReadForcefield, Mass
+  use forcefield, only: ReadForcefield, Mass, MW
   implicit none
 
 contains
@@ -43,6 +43,13 @@ contains
     call mtk%build_atom_index_map
     call mtk%build_rigid_local
     call mtk%check_bonded_ghosts
+
+    !** mW water: the lists must reach its cutoff
+    if(MW%used .and. mtk%rcut < real(MW%rcut,pr))then
+      if(myrank == 0)write(error_unit,'(a,f8.4,a)') &
+        ' pair_style mw: "Cutoff distance" must be at least ',MW%rcut,' A (1.8 sigma)'
+      call MPI_Abort(MPI_Communicator,1,ierr)
+    end if
 
     !** Initialize neighbor list
     call nlist%init(mtk)

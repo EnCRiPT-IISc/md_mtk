@@ -11,6 +11,7 @@ It can be run as a program or called as a library from your own driver.
   vectorised kernels (AVX-512, SSE, NEON)
 - Harmonic bonds and angles, OPLS dihedrals, improper terms
 - Rigid three-site water (SETTLE)
+- mW monatomic water (Stillinger-Weber two-body and three-body terms)
 - A library interface (`md_mtk` module) for driving the simulation from another program,
   for example for hybrid Monte Carlo
 - Neighbors of every atom within a chosen radius, available to the driver for structural
@@ -63,6 +64,7 @@ improper, pair and reciprocal-space energies, the kinetic energy and the total.
 | `examples/CaCO3` | Calcium carbonate in flexible SPC/Fw water, 6050 atoms |
 | `examples/SPC_Fw` | 2000 flexible SPC/Fw water molecules |
 | `examples/SPC_E` | 2000 rigid SPC/E water molecules |
+| `examples/mW` | 2000 mW (monatomic) water particles |
 
 Each folder also has a `lammps/` subfolder with the equivalent LAMMPS input, for comparison.
 
@@ -185,7 +187,7 @@ call sys%energy(pe, ke)
 |---|---|
 | `src/` | Source code |
 | `build/` | Makefile; object files after a build |
-| `examples/` | Input files for the three systems above |
+| `examples/` | Input files for the systems above |
 | `driver/` | Example drivers that use the library |
 | `utils/` | Conversion script |
 | `tests/` | Test of the rigid-water routines (`make test_settle`) |

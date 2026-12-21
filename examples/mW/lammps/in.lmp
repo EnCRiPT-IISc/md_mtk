@@ -1,0 +1,34 @@
+# mW water (monatomic, Stillinger-Weber form), 2000 particles.
+# Counterpart of ../input.json and ../forcefield.json; data.lmp holds the atoms of
+# ../config.json, a configuration equilibrated at 298.15 K (100 ps of NVT with LAMMPS,
+# started from the oxygen positions of the SPC/E example).
+
+units real
+boundary p p p
+
+atom_style atomic
+
+read_data data.lmp
+
+pair_style sw
+pair_coeff * * mW.sw mW
+
+neighbor 2.0 bin
+
+timestep 5.0
+
+variable TK equal 298.15
+
+velocity all create ${TK} 12345 dist gaussian
+
+fix NVE all nve
+
+thermo 1000
+thermo_style custom step temp ke pe etotal
+
+dump TRAJ all custom 1000 dump.lammpstrj id type element xu yu zu
+dump_modify TRAJ element mW
+
+run 10000
+
+write_data data.eq.lmp

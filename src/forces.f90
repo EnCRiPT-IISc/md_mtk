@@ -6,7 +6,7 @@ submodule(mtk_class) forces
     MPI_Abort, MPI_INTEGER, MPI_REAL, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_IN_PLACE, MPI_STATUSES_IGNORE
   use json_module, only: json_file, json_core, json_value
   use consts, only: lstrlen, PI, TWOPI, K_COULOMB, TO_KCAL
-  use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
+  use forcefield, only: MassInv, Charge, NumberOfAtomTypes,PairPotential, MW, BondPotential, AnglePotential, DihedralPotential, ImproperPotential
   use utils, only: CROSS_PRODUCT
   use fftw3_mod, only: fftw_mpi_init, fftw_mpi_local_size_3d_transposed, &
                        fftw_mpi_plan_dft_r2c_3d, fftw_mpi_plan_dft_c2r_3d, &
@@ -1043,148 +1043,135 @@ contains
   end subroutine forces_buck_mdf
 
   !=============================================================================================
-  subroutine forces_sw2(mtk)
-    type(mtk_object), intent(inout) :: mtk
-
-    real(pr) :: rx12, ry12, rz12, r12sq, r12
-    real(pr) :: rx32, ry32, rz32, r32sq, r32
-    real(pr) :: sr2, sr4, exp_rs, costheta
-    real(pr) :: u12, f12, u123, f123, f32
-    real(pr) :: force1x, force1y, force1z, force3x, force3y, force3z
-
-    integer :: type1,type2
-    integer :: atm1, atm2
-    integer :: k
-    real(pr), parameter :: A=7.049556277_pr,B=0.6022245584_pr,C=4._pr*A*B
-    real(pr) :: epsilon,sigma,rcut,sigmasq
-
-    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
-      ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
-
-      do atm1=1,nlocal
-        type1=AtomType(AtomId(atm1))
-
-        do k=1,nlist%Total_sw2(atm1)
-          atm2=nlist%list_sw2(k,atm1)
-          rx12=rx(atm1)-rx(atm2)
-          ry12=ry(atm1)-ry(atm2)
-          rz12=rz(atm1)-rz(atm2)
-          r12sq=rx12**2+ry12**2+rz12**2
-          r12=sqrt(r12sq)
-          type2=AtomType(AtomId(atm2))
-          epsilon=PairPotential%epsilon(type1,type2)
-          sigmasq=PairPotential%sigmasq(type1,type2)
-          sigma=sqrt(sigmasq)
-          rcut=1.8_pr*sigma
-          if(r12 >= rcut) cycle
-          !** compute ij pair
-          sr2=sigmasq/r12sq
-          sr4=sr2*sr2
-          exp_rs=exp(sigma/(r12-rcut))
-          u12=A*epsilon*(B*sr4-1._pr)*exp_rs
-          f12=(C*epsilon*sr4*exp_rs+u12*(r12*sigma)/(r12-rcut)**2)/r12sq
-          ePot=ePot+u12/2._pr
-          ax(atm1)=ax(atm1)+f12*rx12*MassInv(type1)
-          ay(atm1)=ay(atm1)+f12*ry12*MassInv(type1)
-          az(atm1)=az(atm1)+f12*rz12*MassInv(type1)
-          if(atm2 <= nlocal)then
-            ax(atm2)=ax(atm2)-f12*rx12*MassInv(type2)
-            ay(atm2)=ay(atm2)-f12*ry12*MassInv(type2)
-            az(atm2)=az(atm2)-f12*rz12*MassInv(type2)
-            ePot=ePot+u12/2._pr
-          end if
-        end do
-      end do
-    end associate
-
-  end subroutine forces_sw2
-
-  !=============================================================================================
+  !** mW water: two-body and three-body Stillinger-Weber terms (parameters in MW of the
+  !** module forcefield). list_mw is a full list: all mw neighbors of each local atom.
+  !**  - phi3 is computed by the rank that owns the central atom, for every pair of its
+  !**    neighbors inside the cutoff; all three atoms get their force.
+  !**  - phi2 is computed once per pair: for two local atoms by the one with the lower
+  !**    index, for a local atom and a ghost by the rank the ID rule of nlist_create
+  !**    selects; both atoms get their force.
+  !** Forces on ghosts are left in the ghost slots of pair_ax/ay/az (as accelerations)
+  !** and go back to their owners in ghost_force_reverse, called by compute_forces_pair.
+  !** The arithmetic is in double precision.
   subroutine forces_mw(mtk)
     type(mtk_object), intent(inout) :: mtk
 
-    real(pr) :: rx12, ry12, rz12, r12sq, r12
-    real(pr) :: rx32, ry32, rz32, r32sq, r32
-    real(pr) :: sr2, sr4, exp_rs, costheta
-    real(pr) :: u12, f12, u123, f123, f32
-    real(pr) :: force1x, force1y, force1z, force3x, force3y, force3z
+    integer :: i, j, k, a, b, nn, id1, id2, ja, jb
+    logical :: do_pair
+    real(dp) :: xi, yi, zi, ddx, ddy, ddz, rsq, r, rinv, rc, rcsq, minv
+    real(dp) :: eps, sig, gs, lam_eps, c0, sr4, ex, u, dudr, half
+    real(dp) :: g, cs, dc, h, hc, hra, hrb, fax, fay, faz, fbx, fby, fbz, e2, e3
+    integer,  allocatable, save :: nj(:)
+    real(dp), allocatable, save :: ux(:), uy(:), uz(:), rr(:), eg(:), deg(:)
 
-    integer :: atype
-    integer :: atm1, atm2, atm3
-    integer :: k,l
-    real(pr), parameter :: A=7.049556277_pr,B=0.6022245584_pr,C=4._pr*A*B
-    real(pr), parameter :: epsilon=6.189_pr/TO_KCAL,sigma=2.3925_pr
-    real(pr), parameter :: lambda=23.15_pr,gamma=1.2_pr,costheta0=-1._pr/3._pr
-    real(pr), parameter :: rcut=1.8_pr*sigma,sigmasq=sigma**2
+    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomId=>mtk%AtomId, ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
 
-    associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
-      ax=>mtk%ax(:,5), ay=>mtk%ay(:,5), az=>mtk%az(:,5), ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
+      k=size(nlist%list_mw,1)
+      if(.not. allocated(nj))allocate(nj(k), ux(k), uy(k), uz(k), rr(k), eg(k), deg(k))
 
-      do atm2=1,nlocal
-        atype=AtomType(AtomId(atm2))
+      eps=MW%epsilon
+      sig=MW%sigma
+      rc=MW%rcut
+      !** neighbors closer than sigma/100 to the cutoff are left out: there the
+      !** exponentials are below exp(-100) and their products would underflow
+      rcsq=(rc-0.01_dp*sig)**2
+      gs=MW%gamma*sig
+      lam_eps=MW%lambda*eps
+      c0=MW%costheta0
+      minv=real(MassInv(MW%atype),dp)
+      e2=0._dp
+      e3=0._dp
 
-        do k=1,nlist%Total_mw(atm2)
-          atm1=nlist%list_mw(k,atm2)
-          rx12=rx(atm1)-rx(atm2)
-          ry12=ry(atm1)-ry(atm2)
-          rz12=rz(atm1)-rz(atm2)
-          r12sq=rx12**2+ry12**2+rz12**2
-          r12=sqrt(r12sq)
-          if(r12 >= rcut) cycle
-          !** compute ij pair
-          sr2=sigmasq/r12sq
-          sr4=sr2*sr2
-          exp_rs=exp(sigma/(r12-rcut))
-          u12=A*epsilon*(B*sr4-1._pr)*exp_rs
-          f12=(C*epsilon*sr4*exp_rs+u12*(r12*sigma)/(r12-rcut)**2)/r12sq
-          ePot=ePot+u12/2._pr
-          ax(atm2)=ax(atm2)-f12*rx12*MassInv(atype)
-          ay(atm2)=ay(atm2)-f12*ry12*MassInv(atype)
-          az(atm2)=az(atm2)-f12*rz12*MassInv(atype)
-          if(atm1 <= nlocal)then
-            ax(atm1)=ax(atm1)+f12*rx12*MassInv(atype)
-            ay(atm1)=ay(atm1)+f12*ry12*MassInv(atype)
-            az(atm1)=az(atm1)+f12*rz12*MassInv(atype)
-            ePot=ePot+u12/2._pr
+      do i=1,nlocal
+        if(nlist%Total_mw(i) == 0)cycle
+        xi=real(rx(i),dp); yi=real(ry(i),dp); zi=real(rz(i),dp)
+        id1=AtomId(i)
+
+        !** neighbors inside the cutoff, and the two-body term
+        nn=0
+        do k=1,nlist%Total_mw(i)
+          j=nlist%list_mw(k,i)
+          ddx=real(rx(j),dp)-xi
+          ddy=real(ry(j),dp)-yi
+          ddz=real(rz(j),dp)-zi
+          rsq=ddx**2+ddy**2+ddz**2
+          if(rsq >= rcsq)cycle
+          r=sqrt(rsq)
+          rinv=1._dp/r
+          nn=nn+1
+          nj(nn)=j
+          ux(nn)=ddx*rinv; uy(nn)=ddy*rinv; uz(nn)=ddz*rinv
+          rr(nn)=r
+          g=exp(gs/(r-rc))
+          eg(nn)=g
+          deg(nn)=-g*gs/(r-rc)**2
+
+          !** is this pair ours ?
+          half=1._dp
+          if(j <= nlocal)then
+            do_pair=(j > i)
+          else
+            id2=AtomId(j)
+            if(id1 /= id2)then
+              do_pair=((id1 < id2) .eqv. (iand(id1+id2,1) == 0))
+            else
+              !** an atom and its own image: seen from both sides, the forces cancel
+              do_pair=.false.
+              half=0.5_dp
+            end if
           end if
+          if(.not. do_pair .and. half == 1._dp)cycle
+          sr4=(sig*rinv)**4
+          ex=exp(sig/(r-rc))
+          u=MW%A2*eps*(MW%B2*sr4-1._dp)*ex
+          if(.not. do_pair)then
+            e2=e2+half*u
+            cycle
+          end if
+          e2=e2+u
+          dudr=-4._dp*MW%A2*eps*MW%B2*sr4*rinv*ex-u*sig/(r-rc)**2
+          !** force on j is -dudr*u_ij, on i the opposite
+          dudr=dudr*minv
+          pair_ax(i)=pair_ax(i)+dudr*ux(nn)
+          pair_ay(i)=pair_ay(i)+dudr*uy(nn)
+          pair_az(i)=pair_az(i)+dudr*uz(nn)
+          pair_ax(j)=pair_ax(j)-dudr*ux(nn)
+          pair_ay(j)=pair_ay(j)-dudr*uy(nn)
+          pair_az(j)=pair_az(j)-dudr*uz(nn)
+        end do
 
-          !** compute ijk triplet
-          do l=k+1,nlist%Total_mw(atm2)
-            atm3=nlist%list_mw(l,atm2)
-            rx32=rx(atm3)-rx(atm2)
-            ry32=ry(atm3)-ry(atm2)
-            rz32=rz(atm3)-rz(atm2)
-            r32sq=rx32**2+ry32**2+rz32**2
-            r32=sqrt(r32sq)
-            if(r32 >= rcut) cycle
-            costheta=(rx12*rx32+ry12*ry32+rz12*rz32)/(r12*r32)
-            u123=lambda*epsilon*(costheta-costheta0)**2*exp(gamma*sigma/(r12-rcut))*exp(gamma*sigma/(r32-rcut))
-            f123=2._pr*u123/(costheta-costheta0)
-            f12=u123*gamma*sigma/(r12-rcut)**2
-            f32=u123*gamma*sigma/(r32-rcut)**2
-            force1x=f123*(rx32/(r12*r32)-costheta*rx12/r12sq)-f12*rx12/r12
-            force1y=f123*(ry32/(r12*r32)-costheta*ry12/r12sq)-f12*ry12/r12
-            force1z=f123*(rz32/(r12*r32)-costheta*rz12/r12sq)-f12*rz12/r12
-            force3x=f123*(rx12/(r12*r32)-costheta*rx32/r32sq)-f32*rx32/r32
-            force3y=f123*(ry12/(r12*r32)-costheta*ry32/r32sq)-f32*ry32/r32
-            force3z=f123*(rz12/(r12*r32)-costheta*rz32/r32sq)-f32*rz32/r32
-            ePot=ePot+u123
-            ax(atm2)=ax(atm2)+(force1x+force3x)*MassInv(atype)
-            ay(atm2)=ay(atm2)+(force1y+force3y)*MassInv(atype)
-            az(atm2)=az(atm2)+(force1z+force3z)*MassInv(atype)
-            if(atm1 <= nlocal)then
-              ax(atm1)=ax(atm1)-force1x*MassInv(atype)
-              ay(atm1)=ay(atm1)-force1y*MassInv(atype)
-              az(atm1)=az(atm1)-force1z*MassInv(atype)
-            end if
-            if(atm3 <= nlocal)then
-              ax(atm3)=ax(atm3)-force3x*MassInv(atype)
-              ay(atm3)=ay(atm3)-force3y*MassInv(atype)
-              az(atm3)=az(atm3)-force3z*MassInv(atype)
-            end if
+        !** three-body term with i as the central atom
+        do a=1,nn-1
+          ja=nj(a)
+          do b=a+1,nn
+            jb=nj(b)
+            cs=ux(a)*ux(b)+uy(a)*uy(b)+uz(a)*uz(b)
+            dc=cs-c0
+            h=lam_eps*dc**2*eg(a)*eg(b)
+            e3=e3+h
+            hc=2._dp*lam_eps*dc*eg(a)*eg(b)      ! dh/dcos
+            hra=lam_eps*dc**2*deg(a)*eg(b)       ! dh/dr_a
+            hrb=lam_eps*dc**2*eg(a)*deg(b)       ! dh/dr_b
+            !** forces on a and b (minus the gradient), times 1/mass
+            fax=-(hra*ux(a)+hc*(ux(b)-cs*ux(a))/rr(a))*minv
+            fay=-(hra*uy(a)+hc*(uy(b)-cs*uy(a))/rr(a))*minv
+            faz=-(hra*uz(a)+hc*(uz(b)-cs*uz(a))/rr(a))*minv
+            fbx=-(hrb*ux(b)+hc*(ux(a)-cs*ux(b))/rr(b))*minv
+            fby=-(hrb*uy(b)+hc*(uy(a)-cs*uy(b))/rr(b))*minv
+            fbz=-(hrb*uz(b)+hc*(uz(a)-cs*uz(b))/rr(b))*minv
+            pair_ax(ja)=pair_ax(ja)+fax
+            pair_ay(ja)=pair_ay(ja)+fay
+            pair_az(ja)=pair_az(ja)+faz
+            pair_ax(jb)=pair_ax(jb)+fbx
+            pair_ay(jb)=pair_ay(jb)+fby
+            pair_az(jb)=pair_az(jb)+fbz
+            pair_ax(i)=pair_ax(i)-fax-fbx
+            pair_ay(i)=pair_ay(i)-fay-fby
+            pair_az(i)=pair_az(i)-faz-fbz
           end do
         end do
       end do
+      ePot=ePot+e2+e3
     end associate
 
   end subroutine forces_mw
@@ -1211,7 +1198,7 @@ contains
       !** own the atoms, and the local part is copied to column 5 of the accelerations.
       kernels=any(PairPotential%pair_style == 'lj') .or. any(PairPotential%pair_style == 'lj/mdf') .or. &
         any(PairPotential%pair_style == 'buck') .or. any(PairPotential%pair_style == 'buck/mdf') .or. &
-        any(PairPotential%pair_style == 'coul')
+        any(PairPotential%pair_style == 'coul') .or. MW%used
       if(kernels)then
         if(.not. allocated(pair_ax))allocate(pair_ax(size(rx)), pair_ay(size(rx)), pair_az(size(rx)))
         ntot=nlocal+mtk%nghosts
@@ -1269,20 +1256,15 @@ contains
           PairPotential%q1q2, MassInv, NumberOfAtomTypes, alpha, alpha_by_sqrt_pi)
       end if
 
+      !** mw (Fortran, two-body and three-body terms)
+      if(MW%used)call forces_mw(mtk)
+
       if(kernels)then
         call mtk%ghost_force_reverse(pair_ax, pair_ay, pair_az)
         ax(1:nlocal)=pair_ax(1:nlocal)
         ay(1:nlocal)=pair_ay(1:nlocal)
         az(1:nlocal)=pair_az(1:nlocal)
       end if
-
-      !** sw2 and mw keep the older convention: a pair with a ghost is listed on both
-      !** ranks, each takes the force on its own atom and half the pair energy
-      !** sw2
-      if(any(PairPotential%pair_style == 'sw2'))call forces_sw2(mtk)
-
-      !** mw
-      if(any(PairPotential%pair_style == 'mw'))call forces_mw(mtk)
     end associate
   end subroutine compute_forces_pair
 

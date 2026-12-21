@@ -1,0 +1,12 @@
+{
+  "Forcefield file"         : "forcefield.json",
+  "Config file"             : "config.json",
+  "Cutoff distance"         : 4.3065,
+  "Neighbor list skin"      : 2.0,
+  "Timestep"                : 5.0,
+  "Number of timesteps"     : 10000,
+  "Temperature"             : 298.15,
+  "Print frequency"         : 1000,
+  "Random number seed"      : 243,
+  "kspace"                  : false
+}
