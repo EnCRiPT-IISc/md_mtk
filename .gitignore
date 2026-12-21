@@ -12,3 +12,7 @@ Makefile.local
 sim.log
 sim.*.log
 .DS_Store
+config_final.json
+log.lammps
+dump.lammpstrj
+data.eq.lmp
