@@ -44,6 +44,7 @@ forcefield.json
                       no short-range term, or one with zero strength -> coul
                     hybrid and hybrid/overlay are understood. MD-MTK always adds the
                     Ewald real-space term from the charges.
+                      sw (Stillinger-Weber)      -> mw and sw2, see below
   "Bond potential"      harmonic
   "Angle potential"     harmonic, cosine/squared
   "Dihedral potential"  opls
@@ -53,10 +54,24 @@ forcefield.json
                     and angle leave "Bonds" and "Angles"; bond and angle types that are
                     left without terms are dropped and the others renumbered.
 
+pair_style sw
+  "pair_coeff * * file element ..." names the potential file (looked up relative to the
+  input file) and one element per atom type. The elements are offered as type names.
+  MD-MTK has the Stillinger-Weber form of mW water only, so the file must fit it:
+    - a = 1.8, A = 7.049556277, B = 0.6022245584, p = 4, q = 0 for every pair;
+    - at most one element with a three-body term (lambda not zero in its entry
+      "X X X"), with gamma = 1.2 and costheta0 = -1/3; that pair becomes
+      {"pair_style": "mw", "epsilon", "sigma", "lambda"};
+    - lambda = 0 in every entry with another element; those pairs become
+      {"pair_style": "sw2", "epsilon", "sigma"} (two-body term only).
+  The two-body term of a pair i-j is read from the entry "i j j", as LAMMPS does; the
+  entries "i j j" and "j i i" must agree. sw cannot be combined with other pair styles.
+
 input.json
   "Forcefield file", "Config file"   forcefield.json and config.json
   "Cutoff distance", "MDF distance"  from pair_style (the MDF distance only with an
-                                     .../mdf style)
+                                     .../mdf style); with pair_style sw the largest
+                                     a*sigma of the pairs
   "Neighbor list skin"               neighbor; the LAMMPS default (2.0) if absent
   "Timestep"                         timestep, in fs; the LAMMPS default (1 fs) if absent
   "Number of timesteps"              sum of the run commands; 0 if there is none
@@ -111,7 +126,13 @@ PAIR_STYLES = {
     "buck/coul/long":   ("buck", ("A", "rho", "C"), True),
     "buck/mdf":         ("buck/mdf", ("A", "rho", "C"), False),
     "coul/long":        (None, (), True),
+    "sw":               ("mw", (), False),      # handled by Converter.set_sw
 }
+# Stillinger-Weber constants that MD-MTK fixes (styles mw and sw2): name -> (value, column
+# in an entry of the potential file, counted after the three elements)
+SW_PAIR_CONSTANTS = {"a": (1.8, 2), "A": (7.049556277, 6), "B": (0.6022245584, 7),
+                     "p": (4.0, 8), "q": (0.0, 9)}
+SW_TRIPLET_CONSTANTS = {"gamma": (1.2, 4), "costheta0": (-1.0 / 3.0, 5)}
 # parameters that are energies (times a power of length) and scale with the energy unit
 ENERGY_PARAMETERS = {"epsilon", "A", "C", "k", "K", "K1", "K2", "K3", "K4"}
 
@@ -264,6 +285,8 @@ class Converter:
         self.pair_mix = "geometric"
         self.pair_short = {}              # (i, j) -> (LAMMPS style, [coefficients])
         self.pair_coulomb = set()         # pairs with a Coulomb term
+        self.sw = None                    # pair_style sw: (i, j) -> (MD-MTK style, {parameter: value})
+        self.sw_cutoff = None             # largest a*sigma of the sw pairs
         self.bonded_style = {kind: None for kind in BONDED_KINDS}
         self.bonded_coeff = {kind: {} for kind in BONDED_KINDS}   # type -> (LAMMPS style, [coefficients])
         self.shake = None                 # (bond types, angle types)
@@ -441,6 +464,9 @@ class Converter:
                     stop(f"pair style '{w}' is not supported (supported: {', '.join(sorted(PAIR_STYLES))})")
                 self.pair_style.append((w, []))
         self.pair_short, self.pair_coulomb = {}, set()
+        self.sw, self.sw_cutoff = None, None
+        if "sw" in [name for name, _ in self.pair_style] and (self.pair_hybrid or len(self.pair_style) > 1):
+            stop("pair_style sw cannot be combined with other pair styles")
 
     def cmd_pair_modify(self, rest, raw, comment):
         for key, value in zip(rest, rest[1:]):
@@ -457,6 +483,9 @@ class Converter:
     def cmd_pair_coeff(self, rest, raw, comment):
         if self.data_file is None:
             stop("pair_coeff comes before read_data")
+        if self.pair_style and self.pair_style[0][0] == "sw":
+            self.set_sw(rest)
+            return
         for word, r in zip(rest[:2], raw[:2]):
             self.type_name_hint(r, list(type_range(word, self.ntypes, "atom type in pair_coeff")))
         self.set_pair(rest[0], rest[1], rest[2:])
@@ -493,6 +522,83 @@ class Converter:
                         stop(f"types {pair[0]} and {pair[1]} have two short-range terms ({old[0]} and "
                              f"{style}); MD-MTK has one per pair")
                     self.pair_short[pair] = (style, coeffs)
+
+    def set_sw(self, rest):
+        """pair_coeff * * file element ... of pair_style sw: the pairs as mw and sw2."""
+        if len(rest) < 3 or rest[0] != "*" or rest[1] != "*":
+            stop("pair_style sw: 'pair_coeff * * file element ...' is expected")
+        elements = rest[3:]
+        if len(elements) != self.ntypes:
+            stop(f"pair_coeff * * {rest[2]}: {self.ntypes} elements expected, one per atom type")
+        if "NULL" in elements:
+            stop("pair_style sw: the element NULL (a type without this potential) is not supported")
+        for t, element in enumerate(elements, start=1):
+            self.names[2].setdefault(t, element)
+
+        # the potential file: entries of three elements and eleven numbers, which may
+        # run over several lines
+        path = os.path.join(os.path.dirname(self.input_file), rest[2])
+        try:
+            with open(path) as f:
+                words = [w for line in f for w in line.partition("#")[0].split()]
+        except OSError as err:
+            stop(f"cannot read the potential file {path}: {err.strerror}")
+        if len(words) % 14:
+            stop(f"{path}: every entry must have three elements and eleven numbers")
+        entries = {}
+        for k in range(0, len(words), 14):
+            entries[tuple(words[k:k+3])] = [number(w, f"entry {' '.join(words[k:k+3])} of {path}")
+                                            for w in words[k+3:k+14]]
+
+        def entry(a, b, c):
+            if (a, b, c) not in entries:
+                stop(f"{path}: no entry '{a} {b} {c}'")
+            return entries[(a, b, c)]
+
+        def check(a, b, c, constants):
+            for name, (value, column) in constants.items():
+                found = entry(a, b, c)[column]
+                if abs(found - value) > 1.0e-6 * max(1.0, abs(value)):
+                    stop(f"{path}, entry '{a} {b} {c}': {name} = {fmt(found)}, but MD-MTK has "
+                         f"{name} = {fmt(value)} fixed for the styles mw and sw2")
+
+        distinct = sorted(set(elements))
+        # the three-body term: lambda*epsilon of every triplet of the elements in use
+        three_body = [e for e in distinct if entry(e, e, e)[3] * entry(e, e, e)[0] != 0.0]
+        if len(three_body) > 1:
+            stop(f"{path}: {' and '.join(three_body)} both have a three-body term; MD-MTK has it for "
+                 "one atom type only")
+        for a in distinct:
+            for b in distinct:
+                for c in distinct:
+                    if (a, b, c) != tuple(three_body * 3) and entry(a, b, c)[3] * entry(a, b, c)[0] != 0.0:
+                        stop(f"{path}, entry '{a} {b} {c}': lambda is not zero; MD-MTK has the "
+                             "three-body term only among atoms of one type")
+        if three_body and elements.count(three_body[0]) > 1:
+            stop(f"pair_style sw: {three_body[0]} is the element of several atom types; MD-MTK has the "
+                 "three-body term for one atom type only")
+
+        self.sw, self.sw_cutoff = {}, 0.0
+        for i in range(1, self.ntypes + 1):
+            for j in range(i, self.ntypes + 1):
+                a, b = elements[i-1], elements[j-1]
+                epsilon, sigma = entry(a, b, b)[0], entry(a, b, b)[1]
+                other = entry(b, a, a)
+                if abs(other[0] - epsilon) > 1.0e-6 * abs(epsilon) or abs(other[1] - sigma) > 1.0e-6 * abs(sigma):
+                    stop(f"{path}: the entries '{a} {b} {b}' and '{b} {a} {a}' differ in epsilon or sigma")
+                if epsilon == 0.0:
+                    self.sw[(i, j)] = ("coul", {})
+                    continue
+                check(a, b, b, SW_PAIR_CONSTANTS)
+                check(b, a, a, SW_PAIR_CONSTANTS)
+                self.sw_cutoff = max(self.sw_cutoff, SW_PAIR_CONSTANTS["a"][0] * sigma)
+                if three_body and a == b == three_body[0]:
+                    check(a, a, a, SW_TRIPLET_CONSTANTS)
+                    self.sw[(i, j)] = ("mw", {"epsilon": epsilon, "sigma": sigma, "lambda": entry(a, a, a)[3]})
+                else:
+                    self.sw[(i, j)] = ("sw2", {"epsilon": epsilon, "sigma": sigma})
+        if self.sw_cutoff == 0.0:
+            stop(f"{path}: epsilon is zero for every pair")
 
     # bonded interactions --------------------------------------------------------------
     def bonded_command(self, kind, rest):
@@ -610,6 +716,8 @@ class Converter:
     def input_settings(self):
         """Key/value pairs of input.json, in the order of the example files."""
         cutoffs = sorted({a[-1] for _, a in self.pair_style if a})
+        if self.sw_cutoff:
+            cutoffs = [round(self.sw_cutoff, 6)]
         inner = sorted({a[0] for s, a in self.pair_style if s.endswith("/mdf") and len(a) > 1})
         if not cutoffs:
             stop("no cutoff found in pair_style")
@@ -736,6 +844,14 @@ class Converter:
     def pair_potentials(self, types):
         """One (i, j, MD-MTK style, {parameter: value}) per pair of types."""
         charged = [abs(q) > 0.0 for _, _, q in types]
+        if self.pair_style and self.pair_style[0][0] == "sw":
+            if self.sw is None:
+                stop("pair_style sw: no pair_coeff command")
+            if any(charged):
+                self.note("WARNING: there are charged atom types; MD-MTK computes their Coulomb "
+                          "interaction, LAMMPS with pair_style sw does not")
+            return [(i, j, style, {n: self.energy(n, v) for n, v in params.items()})
+                    for (i, j), (style, params) in sorted(self.sw.items())]
         result = []
         for i in range(1, self.ntypes + 1):
             for j in range(i, self.ntypes + 1):

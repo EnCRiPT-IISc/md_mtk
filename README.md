@@ -11,8 +11,8 @@ It can be run as a program or called as a library from your own driver.
   vectorised kernels (AVX-512, SSE, NEON)
 - Harmonic bonds and angles, OPLS dihedrals, improper terms
 - Rigid three-site water (SETTLE)
-- mW monatomic water (Stillinger-Weber two-body and three-body terms), also with
-  united-atom methane
+- mW monatomic water (Stillinger-Weber two-body and three-body terms; pair style `mw`),
+  also with united-atom methane (two-body style `sw2`)
 - A library interface (`md_mtk` module) for driving the simulation from another program,
   for example for hybrid Monte Carlo
 - Neighbors of every atom within a chosen radius, available to the driver for structural
@@ -81,6 +81,13 @@ utils/lammps2mtk.py lammps/in.lmp
 
 It asks for a name for each atom type. The supported styles and the conditions on the
 LAMMPS files are listed at the top of the script.
+
+Pair styles it converts: `lj/cut`, `lj/cut/coul/long`, `lj/mdf`, `buck`, `buck/coul/long`,
+`buck/mdf` (also inside `hybrid` and `hybrid/overlay`), and `sw`. For `sw` it reads the
+potential file named in `pair_coeff`: the element with a three-body term becomes the
+MD-MTK style `mw`, and the other pairs the two-body style `sw2`. This covers mW water,
+mW water with united-atom methane, and one-element Stillinger-Weber materials with the
+standard constants, such as silicon.
 
 ## Using the library
 
