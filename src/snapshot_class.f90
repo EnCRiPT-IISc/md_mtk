@@ -5,7 +5,7 @@ submodule(mtk_class) snapshot_class
   !**                                                                                   **
   !** A snapshot holds, for the local atoms of each rank: IDs, positions, all six       **
   !** acceleration columns, the potential energies and the displacement since the last  **
-  !** neighbor-list build. Velocities are not saved: the caller draws new ones after    **
+  !** neighbor-list build, and the box length. Velocities are not saved: the caller draws new ones after    **
   !** every trial (generate_velocities, constrain_velocities, scatter_velocities).      **
   !** Ghost atoms and neighbor lists are rebuilt on restore.                            **
   !*************************************************************************************
@@ -19,6 +19,7 @@ contains
 
     snapshot%nlocal=0
     snapshot%ePot=0._dp
+    snapshot%box=mtk%box
     snapshot%AtomId=mtk%AtomId
     snapshot%rx=mtk%rx
     snapshot%ry=mtk%ry
@@ -48,6 +49,7 @@ contains
     snapshot%ay=mtk%ay
     snapshot%az=mtk%az
     snapshot%ePot=mtk%ePot
+    snapshot%box=mtk%box
 
     snapshot%dx(1:nlocal)=nlist%dx(1:nlocal)
     snapshot%dy(1:nlocal)=nlist%dy(1:nlocal)
@@ -60,6 +62,10 @@ contains
     type(mtk_snapshot), intent(in) :: snapshot
 
     integer :: nlocal
+
+    !** back to the box of the saved configuration, if it was changed since (set_box
+    !** returns at once otherwise): the saved atoms lie in the sub-domains of that box
+    call mtk%set_box(snapshot%box)
 
     nlocal=snapshot%nlocal
     mtk%nlocal=nlocal

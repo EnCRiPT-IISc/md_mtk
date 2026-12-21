@@ -19,14 +19,11 @@ contains
       rskin=mtk%rcut+mtk%neigh_skin
       rskinsq=rskin**2
 
-      cell=rskin/2._pr
-      ncells=int(mtk%box/cell)
-      cell=mtk%box/real(ncells,pr)
+      !** cell grid for the box length
+      call nlist%set_cells(mtk)
 
-      !** cells -2..ncells+1 per dimension (two ghost layers on each side)
       local_n=size(mtk%rx)
-      allocate(nlist%cstart(0:(ncells+4)**3), nlist%cfill(0:(ncells+4)**3-1), &
-               nlist%ccell(local_n), nlist%cidx(local_n), &
+      allocate(nlist%ccell(local_n), nlist%cidx(local_n), &
                nlist%cx(local_n), nlist%cy(local_n), nlist%cz(local_n))
 
       neigh_vol=(4._pr/3._pr*PI*rskin**3)
@@ -85,6 +82,30 @@ contains
     end associate
 
   end subroutine nlist_init
+
+  !** Cell grid of the neighbor list for the present box length: the cells are at least
+  !** rskin/2 wide and divide the box exactly. Called at start-up (after rskin is set)
+  !** and when the box changes; the cell arrays are allocated again if the number of
+  !** cells has changed. The lists themselves are not touched: call create afterwards.
+  module subroutine nlist_set_cells(nlist,mtk)
+    class(neighbor_list), intent(inout) :: nlist
+    type(mtk_object), intent(in) :: mtk
+
+    integer :: ncells_old
+
+    ncells_old=-1
+    if(allocated(nlist%cstart))ncells_old=nlist%ncells
+
+    nlist%cell=nlist%rskin/2._pr
+    nlist%ncells=int(mtk%box/nlist%cell)
+    nlist%cell=mtk%box/real(nlist%ncells,pr)
+
+    if(nlist%ncells /= ncells_old)then
+      if(allocated(nlist%cstart))deallocate(nlist%cstart, nlist%cfill)
+      !** cells -2..ncells+1 per dimension (two ghost layers on each side)
+      allocate(nlist%cstart(0:(nlist%ncells+4)**3), nlist%cfill(0:(nlist%ncells+4)**3-1))
+    end if
+  end subroutine nlist_set_cells
 
   module subroutine nlist_create(nlist,mtk)
     class(neighbor_list), intent(inout) :: nlist

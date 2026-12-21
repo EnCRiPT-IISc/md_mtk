@@ -15,6 +15,8 @@ It can be run as a program or called as a library from your own driver.
   for example for hybrid Monte Carlo
 - Neighbors of every atom within a chosen radius, available to the driver for structural
   analysis during a run (coordination numbers, Steinhardt order parameters)
+- Changes of the box length from the driver, and the list of molecules, for Monte Carlo
+  volume moves at constant pressure
 
 ## Requirements
 
@@ -143,6 +145,39 @@ call sys%neighbors(6.0_pr, first, list, dx, dy, dz, center_type=[Na,Cl], neighbo
 `driver/q6_driver.f90` is a complete driver built on this routine. It runs MD in blocks and
 computes the Steinhardt q6 order parameter after each block; the q6 calculation itself
 (`compute_q6`) is still a placeholder.
+
+### Changing the volume
+
+`set_box` gives the system a new box length together with new positions, for the volume
+move of a constant-pressure Monte Carlo simulation. The driver scales the positions
+itself; `molecules` tells it which atoms belong together, so that a molecule can be
+moved as a whole:
+
+```fortran
+integer, allocatable :: mol(:)
+integer :: n_mol
+
+allocate(mol(sys%natoms()))
+call sys%molecules(mol, n_mol)             ! mol(i): molecule of atom i
+call sys%save_state                        ! the state to return to
+call sys%positions(x, y, z)
+! ... scale x, y, z for the new box (on rank 0) ...
+call sys%set_box(new_box, x, y, z)         ! all ranks; forces and energy are recomputed
+call sys%energy(pe, ke)
+! accepted: call sys%save_state      rejected: call sys%restore_state
+```
+
+- A molecule is a set of atoms joined by `"Bonds"` of the config file, or the three atoms
+  of one of its `"Rigid waters"`; an atom without bonds is a molecule of its own.
+- `restore_state` returns to the box of the saved state as well as to its positions.
+- The box stays cubic. Its length may not differ by more than 5% from that of the config
+  file: the buffers and the SPME mesh are sized for that box at start-up, and the mesh is
+  kept so that the energy is a smooth function of the volume. For a larger change, write
+  the configuration and start again from it. `set_box` aborts the program for a box
+  outside this range; `box_limits(box_min, box_max)` gives the range, so that a driver
+  can check a proposed box first and end its run in good order.
+- The library has no long-range correction for the Lennard-Jones energy beyond the
+  cutoff, so a density found at constant pressure is that of the truncated potential.
 
 ## Layout
 

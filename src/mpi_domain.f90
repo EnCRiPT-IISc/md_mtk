@@ -81,35 +81,13 @@ contains
         face_neighbors(2*d)   = dest
       end do
 
-      !** identify domain boundaries along each dimension
-      do d = 1, 3
-        domlo(d) = -0.5_pr*box + coords(d) * (box/real(dims(d),pr))
-        domhi(d) = domlo(d) + box/real(dims(d),pr)
-      end do
-
-      !** ghost extent; rigid_dmax (zero without rigid molecules) allows for atoms of
-      !** rigid molecules that lie outside the sub-domain of the rank that owns them
+      !** domain boundaries, ghost hops and wrapping shifts for the box length
+      call set_domain_bounds(mtk,nhop)
+      !** ghost extent (see set_domain_bounds)
       rskin=mtk%rcut+mtk%neigh_skin+rigid_dmax
-      !** A domain thinner than rskin needs ghosts from beyond its nearest neighbor:
-      !** use ceiling(rskin/width) hops in that dimension.
-      !** Migration still moves an atom by at most one domain per rebuild, so the
-      !** domain must stay wider than the neighbor skin.
-      do d = 1, 3
-        if ((domhi(d)-domlo(d)) <= neigh_skin) then
-          if (myrank == 0) write(*,*) 'ERROR: domain size <= neighbor skin in dimension', d
-          call mpi_abort(MPI_Communicator, 1, ierr)
-        end if
-        nhop(d) = ceiling(rskin/(box/real(dims(d),pr)))
-      end do
       nhop_max = maxval(nhop)
       allocate(ns_lo_sv(nhop_max,3), ns_hi_sv(nhop_max,3), nr_lo_sv(nhop_max,3), nr_hi_sv(nhop_max,3))
       allocate(recv_hi_slot(nhop_max,3), recv_lo_slot(nhop_max,3))
-
-      !** Shift for wrapping coordinates in a PBC
-      do d=1,3
-        wrap_lo_off(d) = 0._pr;  if (coords(d) == 0)         wrap_lo_off(d) =  box
-        wrap_hi_off(d) = 0._pr;  if (coords(d) == dims(d)-1) wrap_hi_off(d) = -box
-      end do
 
       !** Plimpton sequential exchange: by dimension d, ntotal includes ghosts from earlier
       !** dimensions, so the hi-face slab in d spans the extended area of all prior dims.
@@ -139,6 +117,111 @@ contains
     end associate
 
   end subroutine setup_mpi_domain
+
+  !---------------------------------------------------------------------------
+  ! What the decomposition takes from the box length: the bounds of this
+  ! rank's sub-domain (domlo, domhi), the shifts that wrap coordinates sent
+  ! across the faces of the box, and hops, the number of ghost-exchange hops
+  ! per dimension. The grid of ranks (dims, coords) is not changed.
+  !---------------------------------------------------------------------------
+  subroutine set_domain_bounds(mtk,hops)
+    class(mtk_object), intent(in) :: mtk
+    integer, intent(out) :: hops(3)
+
+    real(pr) :: rskin
+    integer :: d, ierr
+
+    associate(box=>mtk%box, neigh_skin=>mtk%neigh_skin)
+      !** identify domain boundaries along each dimension
+      do d = 1, 3
+        domlo(d) = -0.5_pr*box + coords(d) * (box/real(dims(d),pr))
+        domhi(d) = domlo(d) + box/real(dims(d),pr)
+      end do
+
+      !** ghost extent; rigid_dmax (zero without rigid molecules) allows for atoms of
+      !** rigid molecules that lie outside the sub-domain of the rank that owns them
+      rskin=mtk%rcut+mtk%neigh_skin+rigid_dmax
+      !** A domain thinner than rskin needs ghosts from beyond its nearest neighbor:
+      !** use ceiling(rskin/width) hops in that dimension.
+      !** Migration still moves an atom by at most one domain per rebuild, so the
+      !** domain must stay wider than the neighbor skin.
+      do d = 1, 3
+        if ((domhi(d)-domlo(d)) <= neigh_skin) then
+          if (myrank == 0) write(*,*) 'ERROR: domain size <= neighbor skin in dimension', d
+          call mpi_abort(CART_COMM, 1, ierr)
+        end if
+        hops(d) = ceiling(rskin/(box/real(dims(d),pr)))
+      end do
+
+      !** Shift for wrapping coordinates in a PBC
+      do d=1,3
+        wrap_lo_off(d) = 0._pr;  if (coords(d) == 0)         wrap_lo_off(d) =  box
+        wrap_hi_off(d) = 0._pr;  if (coords(d) == dims(d)-1) wrap_hi_off(d) = -box
+      end do
+    end associate
+  end subroutine set_domain_bounds
+
+  !---------------------------------------------------------------------------
+  ! Changes the box length (a cubic box, scaled about its centre) and redoes
+  ! everything that was set up from it: the bounds of the sub-domains, the
+  ! cell grid of the neighbor list and the box-dependent part of SPME.
+  ! The positions are not touched, and the atoms keep their owners: the
+  ! caller must follow with positions that fit the new box, through
+  ! scatter_positions (md_set_box) or by restoring a snapshot saved in that
+  ! box (restore_snapshot). Give the same value on all ranks.
+  !
+  ! The buffers of the decomposition and of the neighbor lists were sized at
+  ! start-up from the density, with a factor of two to spare, and the SPME
+  ! mesh was chosen for the box of the config file. The box length may
+  ! therefore not differ from that one by more than BOX_CHANGE_MAX: box_range
+  ! gives the box lengths that are accepted, so that a driver can end its run
+  ! in good order instead of meeting the abort here.
+  !---------------------------------------------------------------------------
+  ! Smallest and largest box length that set_box accepts: BOX_CHANGE_MAX on
+  ! either side of the box length of the config file.
+  module subroutine box_range(mtk,box_min,box_max)
+    class(mtk_object), intent(in) :: mtk
+    real(pr), intent(out) :: box_min, box_max
+
+    real(pr), parameter :: BOX_CHANGE_MAX=0.05_pr
+
+    box_min=mtk%box_start*(1._pr-BOX_CHANGE_MAX)
+    box_max=mtk%box_start*(1._pr+BOX_CHANGE_MAX)
+  end subroutine box_range
+
+  module subroutine set_box(mtk,box)
+    class(mtk_object), intent(inout) :: mtk
+    real(pr), intent(in) :: box
+
+    real(pr) :: box_min, box_max
+    integer :: hops(3), ierr
+
+    if(box == mtk%box)return
+
+    call mtk%box_range(box_min,box_max)
+    if(box < box_min .or. box > box_max)then
+      if(myrank == 0)write(*,'(a,f10.4,a,f10.4,a)')' ERROR: set_box: box length ',box, &
+        ' differs by more than 5% from that of the config file (',mtk%box_start, &
+        '): restart from a configuration with the new box length'
+      call mpi_abort(CART_COMM, 1, ierr)
+    end if
+
+    mtk%box=box
+    mtk%boxinv=1._pr/mtk%box
+    mtk%boxh=0.5_pr*mtk%box
+    mtk%vol=mtk%box**3
+
+    call set_domain_bounds(mtk,hops)
+    !** the arrays of the ghost exchange were allocated for nhop_max hops
+    if(any(hops > nhop_max))then
+      if(myrank == 0)write(*,'(a)')' ERROR: set_box: the sub-domains became thinner than the ghost extent'
+      call mpi_abort(CART_COMM, 1, ierr)
+    end if
+    nhop=hops
+
+    call nlist%set_cells(mtk)
+    call spme_set_box(mtk%box,mtk%neigh_skin)
+  end subroutine set_box
 
   !---------------------------------------------------------------------------
   ! Rank 0 owns the full initial configuration and ships each atom to the

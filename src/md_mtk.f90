@@ -25,6 +25,7 @@ module md_mtk
   private :: md_init, md_run, md_energy, md_new_velocities, md_save_state, md_restore_state
   private :: md_positions, md_set_positions, md_write_config, md_natoms, md_natom_types, md_box_length
   private :: md_random_number, md_atoms, md_neighbors, md_cutoff, md_type_name, md_type_index
+  private :: md_set_box, md_molecules, md_box_limits
 
   !** the same constants as in the module consts: PR is the kind of positions and
   !** velocities, DP the kind of energies
@@ -42,6 +43,9 @@ module md_mtk
     procedure :: restore_state  => md_restore_state
     procedure :: positions      => md_positions
     procedure :: set_positions  => md_set_positions
+    procedure :: set_box        => md_set_box
+    procedure :: molecules      => md_molecules
+    procedure :: box_limits     => md_box_limits
     procedure :: atoms          => md_atoms
     procedure :: neighbors      => md_neighbors
     procedure :: cutoff         => md_cutoff
@@ -86,13 +90,14 @@ module md_mtk
       real(pr), intent(in), optional :: temperature
     end subroutine md_new_velocities
 
-    !** Stores the current configuration (positions, forces, potential energy; not the
-    !** velocities) inside the library. A later save replaces it.
+    !** Stores the current configuration (positions, box length, forces, potential
+    !** energy; not the velocities) inside the library. A later save replaces it.
     module subroutine md_save_state(sys)
       class(md_system), intent(inout) :: sys
     end subroutine md_save_state
 
-    !** Returns to the configuration stored by the last save_state.
+    !** Returns to the configuration stored by the last save_state, and to its box
+    !** length if set_box has changed it since.
     module subroutine md_restore_state(sys)
       class(md_system), intent(inout) :: sys
     end subroutine md_restore_state
@@ -118,6 +123,44 @@ module md_mtk
       class(md_system), intent(inout) :: sys
       real(pr), dimension(:), intent(in) :: x, y, z
     end subroutine md_set_positions
+
+    !** Changes the box length to box (A) and replaces the positions of all atoms, for a
+    !** volume move of a Monte Carlo simulation. The box stays cubic and centred on the
+    !** origin. x, y, z are as in set_positions: the caller scales the positions itself,
+    !** in the way its move requires (for example molecule by molecule). Everything that
+    !** depends on the box is set up again, and forces and potential energy are
+    !** recomputed, so energy() and run() can follow directly.
+    !** Give the same box on all ranks. It may not differ by more than 5% from the box
+    !** length of the config file: the buffers and the SPME mesh were sized for that one
+    !** (the mesh is kept, so that the energy is a smooth function of the box length).
+    !** A state stored by save_state is not changed; restore_state returns to its box.
+    module subroutine md_set_box(sys,box,x,y,z)
+      class(md_system), intent(inout) :: sys
+      real(pr), intent(in) :: box
+      real(pr), dimension(:), intent(in) :: x, y, z
+    end subroutine md_set_box
+
+    !** Smallest and largest box length (A) that set_box accepts: 5% on either side of
+    !** the box length of the config file. A driver that proposes box lengths should
+    !** check them against these limits and end its run in good order (write_config)
+    !** when one is outside: set_box aborts the program for such a box. The limits do
+    !** not change during a run; the same on all ranks.
+    module subroutine md_box_limits(sys,box_min,box_max)
+      class(md_system), intent(in) :: sys
+      real(pr), intent(out) :: box_min, box_max
+    end subroutine md_box_limits
+
+    !** Molecule of every atom: mol(i) is the number of the molecule of atom i (atom ID);
+    !** mol must have natoms() elements and is filled on every rank. Atoms joined by a
+    !** chain of "Bonds" of the config file, and the atoms of one of its "Rigid waters",
+    !** form a molecule; an atom without bonds is a molecule of its own. The molecules
+    !** are numbered from 1 in the order of their atom with the lowest ID. n_mol, if
+    !** present, is their number. They do not change during a run.
+    module subroutine md_molecules(sys,mol,n_mol)
+      class(md_system), intent(in) :: sys
+      integer, dimension(:), intent(out) :: mol
+      integer, intent(out), optional :: n_mol
+    end subroutine md_molecules
 
     !** Global ID and type of all atoms; both arrays must have natoms() elements and
     !** are filled on every rank. They do not change during a run.
@@ -349,6 +392,46 @@ contains
     end if
     call mtk%scatter_positions(world,rx,ry,rz)
   end subroutine md_set_positions
+
+  module subroutine md_set_box(sys,box,x,y,z)
+    class(md_system), intent(inout) :: sys
+    real(pr), intent(in) :: box
+    real(pr), dimension(:), intent(in) :: x, y, z
+    integer :: n
+    call stop_with(sys,'set_box')
+    if(box <= 0._pr)call stop_with(sys,'set_box','box must be positive')
+    n=mtk%NumberOfAtoms
+    if(.not. allocated(rx))allocate(rx(n),ry(n),rz(n))
+    if(myrank == 0)then
+      if(size(x) < n .or. size(y) < n .or. size(z) < n) &
+        call stop_with(sys,'set_box','x, y, z must have natoms() elements')
+      rx(1:n)=x(1:n)
+      ry(1:n)=y(1:n)
+      rz(1:n)=z(1:n)
+    end if
+    !** the box first: scatter_positions wraps the atoms into it and gives each rank
+    !** the atoms of its sub-domain
+    call mtk%set_box(box)
+    call mtk%scatter_positions(world,rx,ry,rz)
+  end subroutine md_set_box
+
+  module subroutine md_box_limits(sys,box_min,box_max)
+    class(md_system), intent(in) :: sys
+    real(pr), intent(out) :: box_min, box_max
+    call stop_with(sys,'box_limits')
+    call mtk%box_range(box_min,box_max)
+  end subroutine md_box_limits
+
+  module subroutine md_molecules(sys,mol,n_mol)
+    class(md_system), intent(in) :: sys
+    integer, dimension(:), intent(out) :: mol
+    integer, intent(out), optional :: n_mol
+    integer :: n
+    call stop_with(sys,'molecules')
+    if(size(mol) < mtk%NumberOfAtoms)call stop_with(sys,'molecules','mol must have natoms() elements')
+    call mtk%molecules(mol(1:mtk%NumberOfAtoms),n)
+    if(present(n_mol))n_mol=n
+  end subroutine md_molecules
 
   module subroutine md_atoms(sys,ids,types)
     class(md_system), intent(in) :: sys

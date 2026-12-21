@@ -33,6 +33,9 @@ module mtk_class
     !** box dimensions
     real(pr), public :: box
     real(pr) :: boxinv, boxh
+    !** box length of the config file: the buffers and the SPME mesh are sized for it,
+    !** so set_box accepts only box lengths close to it
+    real(pr) :: box_start
     real(pr) :: vol, density
     !** cutoff radius
     real(pr), public :: rcut
@@ -53,6 +56,9 @@ module mtk_class
     procedure :: generate_velocities
     procedure :: scatter_velocities
     procedure :: scatter_positions
+    procedure :: set_box
+    procedure :: box_range
+    procedure :: molecules=>mtk_molecules
     procedure :: gather_positions
     procedure :: gather_neighbors
     procedure :: constrain_velocities
@@ -98,6 +104,8 @@ module mtk_class
     !** accelerations (same kind as in mtk_object, so that a restore is exact)
     real(dp), dimension(:,:), allocatable :: ax, ay, az  !** Acceleration
     real(dp) :: ePot(6)  !** Potential Energy
+    !** box length of the saved configuration
+    real(pr) :: box
     !** displacement of each local atom since the last neighbor-list build
     real(pr), dimension(:), allocatable :: dx, dy, dz
   end type mtk_snapshot
@@ -124,6 +132,7 @@ module mtk_class
     integer, dimension(:,:), allocatable :: excl
   contains
     procedure, private :: init=>nlist_init
+    procedure, private :: set_cells=>nlist_set_cells
     procedure, private :: create=>nlist_create
     procedure, private :: update=>nlist_update
   end type neighbor_list
@@ -209,6 +218,16 @@ module mtk_class
       class(mtk_object), intent(inout) :: mtk
       type(MPI_Comm), intent(in) :: MPI_Communicator
     end subroutine setup_mpi_domain
+
+    module subroutine set_box(mtk,box)
+      class(mtk_object), intent(inout) :: mtk
+      real(pr), intent(in) :: box
+    end subroutine set_box
+
+    module subroutine box_range(mtk,box_min,box_max)
+      class(mtk_object), intent(in) :: mtk
+      real(pr), intent(out) :: box_min, box_max
+    end subroutine box_range
 
     module subroutine distribute_particles(mtk,rx_g,ry_g,rz_g)
       class(mtk_object), intent(inout) :: mtk
@@ -336,6 +355,17 @@ module mtk_class
       real(pr), intent(in) :: box,rcut,neigh_skin
     end subroutine Initialize_spme4
 
+    module subroutine spme_set_box(box,neigh_skin)
+      implicit none
+      real(pr), intent(in) :: box,neigh_skin
+    end subroutine spme_set_box
+
+    module subroutine mtk_molecules(mtk,mol,n_mol)
+      class(mtk_object), intent(in) :: mtk
+      integer, dimension(:), intent(out) :: mol
+      integer, intent(out) :: n_mol
+    end subroutine mtk_molecules
+
     module subroutine compute_forces_pair(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine compute_forces_pair
@@ -368,6 +398,11 @@ module mtk_class
       type(mtk_object), intent(inout) :: mtk
     end subroutine nlist_init
 
+    module subroutine nlist_set_cells(nlist,mtk)
+      class(neighbor_list), intent(inout) :: nlist
+      type(mtk_object), intent(in) :: mtk
+    end subroutine nlist_set_cells
+
     module subroutine nlist_create(nlist,mtk)
       class(neighbor_list), intent(inout) :: nlist
       type(mtk_object), intent(inout) :: mtk
@@ -393,10 +428,10 @@ module mtk_class
   private :: set_bonded_ghost_range, check_bonded_ghosts
   private :: rigid_init, rigid_place, rigid_report, build_rigid_local
   private :: settle_positions, settle_velocities, rigid_start_velocities, constrain_velocities
-  private :: build_bonded_list, Initialize_spme4
+  private :: build_bonded_list, Initialize_spme4, spme_set_box, mtk_molecules, set_box, box_range
   private :: compute_forces_pair, compute_forces_spme4, compute_forces_bond
   private :: compute_forces_angle, compute_forces_dihedral, compute_forces_improper
-  private :: nlist_init, nlist_create, nlist_update
+  private :: nlist_init, nlist_set_cells, nlist_create, nlist_update
 
   !============================================================================================================
   !** Neighbor List

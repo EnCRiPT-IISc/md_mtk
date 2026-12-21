@@ -222,6 +222,7 @@ contains
     tag="Box length"
     call jCore%get(p0,tag,mtk%box,is_found)
     if(.not. is_found)call InputFileError(tag,config_file)
+    mtk%box_start=mtk%box
     mtk%boxinv=1._pr/mtk%box
     mtk%boxh=0.5_pr*mtk%box
     mtk%vol=mtk%box**3

@@ -471,18 +471,15 @@ contains
   end subroutine build_bonded_list
 
   !=============================================================================================================================
+  !** Ewald parameters and SPME arrays. The mesh size Kf is chosen here from the box
+  !** length and is not changed afterwards; what depends on the box length is set by
+  !** spme_set_box, which is called again when the box changes.
   module subroutine Initialize_spme4(box, rcut, neigh_skin)
     implicit none
     real(pr), intent(in) :: box, rcut, neigh_skin
 
     real(pr), parameter :: precision = -log(1.0e-5_pr)
-    integer :: i, j, kl, ix, iy, iz, m, k_global, ierr
-    real(pr) :: theta, z(3), mvec(3), m2
     integer(c_intptr_t) :: alloc_local
-    integer :: d, r, n, glo, ghi
-    real(pr) :: margin
-    integer :: fft_box(2,3)   ! grid box this rank holds for the FFT: (lo:hi, dim), 0-based
-    integer, allocatable :: fft_box_all(:,:,:), brick_lo_all(:,:), brick_n_all(:,:)
 
     alpha              = sqrt(precision)/rcut
     alpha_by_sqrt_pi   = alpha/sqrt(PI)
@@ -515,6 +512,39 @@ contains
     ! The expression is symmetric in the three directions, so the transposed layout
     ! (second index z, third index y) needs no change in it.
     allocate(PSI(Kf/2+1, Kf, local_n1))
+    allocate(xfer_req(2*nprocs))
+
+    !** what depends on the box length
+    call spme_set_box(box, neigh_skin)
+
+    !** FFTW_MEASURE: the plans are timed once at start-up. On a Xeon Gold 6132 this
+    !** halved the FFT time compared with FFTW_ESTIMATE (no difference on Apple Silicon).
+    !** Measured on a 40^3 grid (2x64-core EPYC, time of one forward + backward pair):
+    !** complex transforms 200 / 265 / 190 us at 8 / 16 / 24 ranks, these 89 / 78 / 70 us.
+    Plan_f = fftw_mpi_plan_dft_r2c_3d( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
+        Q_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_OUT))
+    Plan_b = fftw_mpi_plan_dft_c2r_3d( &
+        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
+        Qinv_slab, Q_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_IN))
+
+  end subroutine Initialize_spme4
+
+  !=============================================================================================
+  !** The parts of the SPME set-up that depend on the box length: the influence function
+  !** PSI, and the brick of each rank with its transfer lists (the brick follows the
+  !** bounds of the sub-domain, domlo and domhi, which must be set for the new box
+  !** before the call). The mesh size Kf is kept. Called at start-up and by set_box.
+  module subroutine spme_set_box(box, neigh_skin)
+    implicit none
+    real(pr), intent(in) :: box, neigh_skin
+    integer :: i, j, kl, ix, iy, iz, m, k_global, ierr
+    real(pr) :: theta, z(3), mvec(3), m2
+    integer :: d, r, n, glo, ghi
+    real(pr) :: margin
+    integer :: fft_box(2,3)   ! grid box this rank holds for the FFT: (lo:hi, dim), 0-based
+    integer, allocatable :: fft_box_all(:,:,:), brick_lo_all(:,:), brick_n_all(:,:)
+
     PSI = 0._pr
     do kl = 1, int(local_n1)
       k_global = int(local_1_start) + kl          ! 1-based global k-index
@@ -553,6 +583,7 @@ contains
       brick_lo(d) = glo
       brick_n(d)  = min(ghi-glo+1, Kf)   ! a brick wider than the box is the whole periodic range
     end do
+    if(allocated(Qbrick))deallocate(Qbrick)
     allocate(Qbrick(product(brick_n)))
 
     !** Grid box this rank holds for the FFT (z-slabs of the real grid with FFTW-MPI)
@@ -566,6 +597,7 @@ contains
     call MPI_Allgather(brick_n,  3, MPI_INTEGER, brick_n_all,  3, MPI_INTEGER, CART_COMM, ierr)
 
     !** Transfer lists: count, then fill
+    if(allocated(b_off))deallocate(b_off, f_off, b_idx, b_buf, f_idx, f_buf)
     allocate(b_off(0:nprocs), f_off(0:nprocs))
     b_off(0) = 0;  f_off(0) = 0
     do r = 0, nprocs-1
@@ -587,21 +619,79 @@ contains
       call brick_box_overlap(brick_lo_all(:,r), brick_n_all(:,r), fft_box, n, &
                              fidx=f_idx(f_off(r)+1:f_off(r+1)), fnx=Kf+2)
     end do
-    allocate(xfer_req(2*nprocs))
     deallocate(fft_box_all, brick_lo_all, brick_n_all)
 
-    !** FFTW_MEASURE: the plans are timed once at start-up. On a Xeon Gold 6132 this
-    !** halved the FFT time compared with FFTW_ESTIMATE (no difference on Apple Silicon).
-    !** Measured on a 40^3 grid (2x64-core EPYC, time of one forward + backward pair):
-    !** complex transforms 200 / 265 / 190 us at 8 / 16 / 24 ranks, these 89 / 78 / 70 us.
-    Plan_f = fftw_mpi_plan_dft_r2c_3d( &
-        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Q_slab, Qinv_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_OUT))
-    Plan_b = fftw_mpi_plan_dft_c2r_3d( &
-        int(Kf,c_intptr_t), int(Kf,c_intptr_t), int(Kf,c_intptr_t), &
-        Qinv_slab, Q_slab, int(CART_COMM%MPI_VAL,c_int32_t), ior(FFTW_MEASURE, FFTW_MPI_TRANSPOSED_IN))
+  end subroutine spme_set_box
 
-  end subroutine Initialize_spme4
+  !=============================================================================================
+  !** Molecule of every atom: mol(i) is the number of the molecule that atom i (atom ID)
+  !** belongs to. Two atoms are in the same molecule if a chain of bonds of the config
+  !** file ("Bonds") joins them, or if they are atoms of the same rigid water ("Rigid
+  !** waters"). An atom without bonds is a molecule of its own. The molecules are
+  !** numbered 1 .. n_mol in the order of their atom with the lowest ID. The same on all
+  !** ranks.
+  module subroutine mtk_molecules(mtk,mol,n_mol)
+    class(mtk_object), intent(in) :: mtk
+    integer, dimension(:), intent(out) :: mol
+    integer, intent(out) :: n_mol
+
+    integer, dimension(:), allocatable :: root
+    integer :: i, k, j, m
+
+    !** root(i): an atom of lower or equal ID in the same molecule; the lowest one
+    !** when followed to its end
+    allocate(root(mtk%NumberOfAtoms))
+    root=[(i,i=1,mtk%NumberOfAtoms)]
+    if(allocated(Bond))then
+      do k=1,size(Bond)
+        do j=1,Bond(k)%Total
+          call join(Bond(k)%AtomNumber(1,j),Bond(k)%AtomNumber(2,j))
+        end do
+      end do
+    end if
+    do m=1,nrigid
+      call join(rigid_atoms(1,m),rigid_atoms(2,m))
+      call join(rigid_atoms(1,m),rigid_atoms(3,m))
+    end do
+
+    !** the lowest atom of a molecule is its own root: it comes first and takes the
+    !** next number, which the other atoms of the molecule then copy
+    n_mol=0
+    do i=1,mtk%NumberOfAtoms
+      k=find(i)
+      if(k == i)then
+        n_mol=n_mol+1
+        mol(i)=n_mol
+      else
+        mol(i)=mol(k)
+      end if
+    end do
+
+  contains
+    !** lowest atom of the molecule of atom i (the paths are shortened on the way)
+    integer function find(i) result(k)
+      integer, intent(in) :: i
+      integer :: a, next
+      k=i
+      do while(root(k) /= k)
+        k=root(k)
+      end do
+      a=i
+      do while(root(a) /= k)
+        next=root(a)
+        root(a)=k
+        a=next
+      end do
+    end function find
+
+    subroutine join(a,b)
+      integer, intent(in) :: a, b
+      integer :: ka, kb
+      ka=find(a)
+      kb=find(b)
+      root(max(ka,kb))=min(ka,kb)
+    end subroutine join
+  end subroutine mtk_molecules
 
   !=============================================================================================
   !** Cells of the brick (blo, bn) that lie inside the grid box fb, visited in brick order.
