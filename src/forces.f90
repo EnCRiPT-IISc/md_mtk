@@ -61,6 +61,11 @@ submodule(mtk_class) forces
   !** Pair accelerations of local and ghost atoms (1:nlocal+nghosts), filled by the C
   !** kernels; see compute_forces_nonbonded
   real(dp), allocatable :: pair_ax(:), pair_ay(:), pair_az(:)
+  !** table of the kernel forces_sw2_avx: for each pair of types A*epsilon, sigma, a*sigma and
+  !** B*sigma**4, each as a single-precision value followed by the remainder of the
+  !** double-precision value (see the kernel)
+  real(pr), allocatable :: sw2_tab(:,:,:)
+  logical :: sw2_scalar=.false.
 
   !** Pair kernels written in C; bodies in forces_avx.c
   interface
@@ -111,6 +116,18 @@ submodule(mtk_class) forces
       integer(c_int), intent(in)    :: ntype
       real(c_float),  intent(in)    :: alpha_v, alpha_by_sqrt_pi_v
     end subroutine forces_buck_avx
+
+    subroutine forces_sw2_avx(rx,ry,rz,list,total,max_buf,ax,ay,az,ePot, &
+        AtomType_a,AtomId_a,N,tab,massinv_a,ntype,aguard) bind(c, name='forces_sw2_avx_')
+      use, intrinsic :: iso_c_binding, only: c_float, c_double, c_int
+      real(c_float),  intent(in)    :: rx(*), ry(*), rz(*)
+      integer(c_int), intent(in)    :: list(*), total(*), max_buf
+      real(c_double), intent(inout) :: ax(*), ay(*), az(*), ePot
+      integer(c_int), intent(in)    :: AtomType_a(*), AtomId_a(*), N
+      real(c_float),  intent(in)    :: tab(*), massinv_a(*)
+      integer(c_int), intent(in)    :: ntype
+      real(c_float),  intent(in)    :: aguard
+    end subroutine forces_sw2_avx
 
     subroutine forces_buck_mdf_avx(rx,ry,rz,box,rcutsq, &
         list,total,max_buf,ax,ay,az,ePot, &
@@ -1049,7 +1066,9 @@ contains
   !** with the fixed A, B and a and eps, sigma of the pair of types. list_sw2 is a half list
   !** like those of the C kernels: each pair is listed once, both atoms get their force,
   !** and the entries of ghosts in pair_ax/ay/az go back to their owners in
-  !** ghost_force_reverse. Double precision.
+  !** ghost_force_reverse. Double precision. This is the reference version of the C
+  !** kernel forces_sw2_avx (single precision), which compute_forces_pair calls; it is
+  !** used instead when the environment variable MDMTK_SW2_SCALAR is set.
   subroutine forces_sw2(mtk)
     type(mtk_object), intent(inout) :: mtk
 
@@ -1468,7 +1487,8 @@ contains
   module subroutine compute_forces_pair(mtk)
     class(mtk_object), intent(inout) :: mtk
 
-    integer :: mb
+    integer :: mb, i, j
+    real(dp) :: sw2_const(4)
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, box=>mtk%box, &
       rcutsq=>mtk%rcutsq, ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
@@ -1523,7 +1543,28 @@ contains
       end if
 
       !** sw2 (Fortran, two-body Stillinger-Weber term)
-      if(any(PairPotential%pair_style == 'sw2'))call forces_sw2(mtk)
+      !** sw2: C kernel; the Fortran routine if MDMTK_SW2_SCALAR is set
+      if(any(PairPotential%pair_style == 'sw2'))then
+        if(.not. allocated(sw2_tab))then
+          allocate(sw2_tab(8,NumberOfAtomTypes,NumberOfAtomTypes))
+          do j=1,NumberOfAtomTypes
+            do i=1,NumberOfAtomTypes
+              sw2_const=[SW_bigA*SW2_epsilon(i,j), SW2_sigma(i,j), SW_acut*SW2_sigma(i,j), SW_bigB*SW2_sigma(i,j)**4]
+              sw2_tab(1:7:2,i,j)=real(sw2_const,pr)
+              sw2_tab(2:8:2,i,j)=real(sw2_const-real(sw2_tab(1:7:2,i,j),dp),pr)
+            end do
+          end do
+          call get_environment_variable('MDMTK_SW2_SCALAR',length=mb)
+          sw2_scalar=(mb > 0)
+        end if
+        if(sw2_scalar)then
+          call forces_sw2(mtk)
+        else
+          mb = size(nlist%list_sw2, 1)
+          call forces_sw2_avx(rx, ry, rz, nlist%list_sw2, nlist%Total_sw2, mb, pair_ax, pair_ay, pair_az, ePot, &
+            AtomType, AtomId, nlocal, sw2_tab, MassInv, NumberOfAtomTypes, real(SW_acut-0.01_dp,pr))
+        end if
+      end if
     end associate
   end subroutine compute_forces_pair
 
