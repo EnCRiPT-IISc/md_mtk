@@ -7,14 +7,14 @@ It can be run as a program or called as a library from your own driver.
 
 - Constant-energy (NVE) dynamics with a multiple-time-step (RESPA) velocity-Verlet integrator
 - Smooth particle-mesh Ewald electrostatics with distributed FFTs (FFTW-MPI)
-- Pair potentials: Lennard-Jones and Buckingham, each with an optional MDF taper, in
-  vectorised kernels (AVX-512, SSE, NEON)
+- Pair potentials: Lennard-Jones and Buckingham, each with an optional MDF taper, and
+  the two-body Stillinger-Weber term (`sw2`), in vectorised kernels (AVX-512, SSE, NEON)
 - Harmonic bonds and angles, OPLS dihedrals, improper terms
 - Rigid three-site water (SETTLE)
 - Three-body potentials, given in their own section of `forcefield.json` and computed
   after the pair potentials: Stillinger-Weber for mW monatomic water (pair style `sw2`
   with the three-body style `sw3`), also with united-atom methane, and Tersoff
-  (style `tersoff`, one or more elements)
+  (style `tersoff`, one or more elements); see [Three-body potentials](#three-body-potentials)
 - A library interface (`md_mtk` module) for driving the simulation from another program,
   for example for hybrid Monte Carlo
 - Neighbors of every atom within a chosen radius, available to the driver for structural
@@ -72,6 +72,53 @@ improper, pair and reciprocal-space energies, the kinetic energy and the total.
 | `examples/Si_tersoff` | 512 silicon atoms, Tersoff potential |
 
 Each folder also has a `lammps/` subfolder with the equivalent LAMMPS input, for comparison.
+
+## Three-body potentials
+
+Potentials with three-body terms have their own section in `forcefield.json`,
+`"Three-body potential"`. Each entry names a style and three atom types. The pair
+potentials are computed first and the three-body potentials after them; a system can have
+either or both. Such systems usually have no charges and run with `"kspace": false` in
+`input.json`.
+
+**mW water** (Stillinger-Weber) is split between the two sections: the two-body term is
+the pair style `sw2` and the three-body term the style `sw3`.
+
+```json
+"Pair potential"       : [{"Pair": ["mW", "mW"], "pair_style": "sw2", "epsilon": 6.189, "sigma": 2.3925}],
+"Three-body potential" : [{"style": "sw3", "Elements": ["mW", "mW", "mW"], "lambda": 23.15}]
+```
+
+- `epsilon` is in kcal/mol and `sigma` in Å. The other constants of the model (a = 1.8,
+  γ = 1.2, cos θ0 = −1/3, A, B) are fixed. `sw3` takes `epsilon` and `sigma` from the
+  `sw2` entry of the same type, and there can be one `sw3` entry only.
+- `sw2` alone is used for pairs without a three-body term, such as water–methane and
+  methane–methane in `examples/mW_methane`.
+- `"Cutoff distance"` in `input.json` must be at least 1.8 times the largest `sigma`.
+- The `sw2` kernel works in single precision; on `examples/mW` its energy differs from
+  the double-precision routine by 0.0003 kcal/mol. Setting the environment variable
+  `MDMTK_SW2_SCALAR` selects the double-precision routine.
+
+**Tersoff** has no pair part: the `"Pair potential"` section is left out, and
+`"Three-body potential"` holds one entry for every ordered triplet of the elements, as in
+a LAMMPS potential file.
+
+```json
+"Three-body potential" : [{"style": "tersoff", "Elements": ["Si", "Si", "Si"],
+                           "m": 3, "gamma": 1.0, "lambda3": 1.3258, "c": 4.8381, "d": 2.0417, "costheta0": 0.0,
+                           "n": 22.956, "beta": 0.33675, "lambda2": 1.3258, "B": 2199.3536444,
+                           "cutoff_R": 3.0, "cutoff_D": 0.2, "lambda1": 3.2394, "A": 75285.7710556}]
+```
+
+- The functional form and the meaning of the parameters are those of `pair_style tersoff`
+  in LAMMPS. `A` and `B` are in kcal/mol (1 eV = 23.060548 kcal/mol), lengths in Å;
+  `cutoff_R` and `cutoff_D` are R and D of the potential file, and `m` is 1 or 3.
+- `"Cutoff distance"` must be at least the largest R + D.
+- The variants `tersoff/mod` and `tersoff/zbl` are not available.
+
+Energies and forces of both potentials agree with LAMMPS on the example systems
+(`examples/mW`, `examples/mW_methane`, `examples/Si_tersoff`), and Tersoff also on
+two-element silicon carbide.
 
 ## Converting a LAMMPS set-up
 
