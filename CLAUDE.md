@@ -13,9 +13,9 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 | `lib/` | `libmd_mtk.dylib` on macOS, `libmd_mtk.so` on Linux (generated) |
 | `include/` | `md_mtk.mod`, the only module file a driver needs (generated) |
 | `tests/` | `test_settle.f90` |
-| `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`, `mW/`, `mW_methane/`: input files and the matching LAMMPS inputs |
+| `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`, `mW/`, `mW_methane/`, `Si_tersoff/`: input files and the matching LAMMPS inputs |
 | `driver/` | Example drivers that use the library. `q6_driver.f90`: MD in blocks, `sys%neighbors` after each block, mean Steinhardt q6 to `q6.dat`; its `compute_q6` is a placeholder that returns zeros. Not built by the `Makefile`; the build command is in the file's header |
-| `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake` and `pair_style sw` as `mw` and `sw2` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; details in the script's header) |
+| `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake`, `pair_style sw` as `sw2` and `sw3`, and `pair_style tersoff` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; details in the script's header) |
 | `docs/` | Notes and plans from earlier work |
 
 `bin/`, `lib/` and `include/` are created by the build and are not tracked. File names in the rest of this document are given without the folder: sources are in `src/`, notes in `docs/`.
@@ -46,15 +46,16 @@ The energies are written there to a log named after the configuration file: `sim
 
 ## Verification and benchmark systems
 
-Five example systems in `examples/`, each with the MD-MTK inputs (`input.json`, `config.json`, `forcefield.json`) and a `lammps/` folder with the matching LAMMPS input and data file:
+Six example systems in `examples/`, each with the MD-MTK inputs (`input.json`, `config.json`, `forcefield.json`) and a `lammps/` folder with the matching LAMMPS input and data file:
 
 | Folder | System |
 |--------|--------|
 | `CaCO3/` | CaCO3 in SPC/Fw water, 6050 atoms; `buck/mdf`, `lj/mdf` and `lj` pairs, RESPA |
 | `SPC_Fw/` | 2000 flexible SPC/Fw waters, RESPA |
 | `SPC_E/` | 2000 rigid SPC/E waters (SETTLE in MD-MTK, `fix shake` in LAMMPS) |
-| `mW/` | 2000 mW water particles (pair style `mw`; `pair_style sw` with `mW.sw` in LAMMPS), no charges, `"kspace": false`, 5 fs time step |
-| `mW_methane/` | 1900 mW water and 100 united-atom methane particles (`mw` for water–water, `sw2` for water–methane and methane–methane; `pair_style sw` with `mW_methane.sw` in LAMMPS), cutoff 7.344 Å |
+| `mW/` | 2000 mW water particles (pair style `sw2` and three-body style `sw3`; `pair_style sw` with `mW.sw` in LAMMPS), no charges, `"kspace": false`, 5 fs time step |
+| `mW_methane/` | 1900 mW water and 100 united-atom methane particles (`sw2` for all three pairs, `sw3` for water; `pair_style sw` with `mW_methane.sw` in LAMMPS), cutoff 7.344 Å |
+| `Si_tersoff/` | 512 silicon atoms, diamond lattice with random displacements of up to 0.05 Å per coordinate, box 21.724 Å (three-body style `tersoff`, no `"Pair potential"` section; `pair_style tersoff` with `Si.tersoff` of LAMMPS, units metal), cutoff 3.2 Å, 1 fs time step |
 
 To run one:
 
@@ -68,7 +69,8 @@ There is no stored reference log. Checks:
 - The vector pair kernels differ from the scalar code by about 0.016 kcal/mol in this number (scalar: −21524.7251). That agreement is partly a cancellation of errors; see `docs/PAIR_KERNEL_ACCURACY_NOTES.md`.
 - Trajectories diverge after the first steps (Lyapunov chaos) — check energy conservation, not trajectory identity.
 - `mW/`, first line of `sim.config.log`: potential energy (column `pair`) −20180.4852 on 1 to 4 ranks, the same as LAMMPS (`lmp` 10 Sep 2025, −20180.4852). It is about −10.09 kcal/mol per particle. The total energy differs from LAMMPS because the starting velocities do.
-- `mW_methane/`, first line of `sim.config.log`: potential energy −19096.8413 on 1 to 4 ranks; LAMMPS gives −19096.8414.
+- `mW_methane/`, first line of `sim.config.log`: potential energy −19096.8412 on 1 to 4 ranks; LAMMPS gives −19096.8414.
+- `Si_tersoff/`, first line of `sim.config.log`: potential energy −54442.9339 on 1 to 4 ranks; LAMMPS gives −2360.869053 eV, which is −54442.934 kcal/mol (1 eV = 23.060548 kcal/mol, the factor of `lammps2mtk.py`).
 
 LAMMPS is installed on the Mac as `~/.local/bin/lmp` (it needs `DYLD_LIBRARY_PATH=$HOME/.local/lib` when started from a shell without it).
 
@@ -126,7 +128,7 @@ Both defined in `consts.f90`.
 | `mtk_class.f90` | Top-level module: defines `mtk_object`, `neighbor_list`, `mtk_snapshot`; all procedure interfaces live here |
 | `initial.f90` | Submodule: `mtk_init`, `read_input`, `read_config` |
 | `integrate.f90` | Submodule: RESPA velocity-Verlet NVE integrator (`nve_run`) |
-| `forces.f90` | Submodule: SPME4 (`Initialize_spme4`, and `spme_set_box` for what depends on the box), pair dispatch, `forces_mw` (mW water), `forces_sw2`, bond, angle, dihedral, improper; `mtk_molecules` |
+| `forces.f90` | Submodule: SPME4 (`Initialize_spme4`, and `spme_set_box` for what depends on the box), `compute_forces_nonbonded` with `compute_forces_pair` (C kernels, `forces_sw2`) and `compute_forces_threebody` (`forces_sw3`, `forces_tersoff`), bond, angle, dihedral, improper; `mtk_molecules` |
 | `forces_avx.c` | Vectorised pair kernels: `lj` (SSE2/AVX-512), `lj/mdf`, `buck`, `buck/mdf` (AVX-512 primary, native NEON 4-wide on aarch64, SSE 4-wide on x86) |
 | `mpi_domain.f90` | Submodule: 3D Cartesian domain decomp; ghost exchange and migration; `set_box`, `box_range` |
 | `neigh_list.f90` | Submodule: cell-list neighbor builder with skin criterion; `nlist_set_cells` sets the cell grid for the box |
@@ -135,7 +137,7 @@ Both defined in `consts.f90`.
 | `test_settle.f90` | Standalone test of the kernels in `tests/` (`make test_settle && build/test_settle`) |
 | `velocity.f90` | Submodule: `generate_velocities`, `zero_linear_momentum`, `compute_kinetic_energy` |
 | `snapshot_class.f90` | Submodule: `init_snapshot`, `save_snapshot`, `restore_snapshot` (for hybrid Monte Carlo) |
-| `forcefield.f90` | FF parameter tables loaded from `forcefield.json` |
+| `forcefield.f90` | FF parameter tables loaded from `forcefield.json`: `PairPotential`, the three-body tables `SW3` and `Tersoff`, bonded terms |
 | `consts.f90`, `consts.inc` | Physical constants and unit conversion factors (the definitions are in the include file) |
 | `random.f90` | RNG utilities |
 | `utils.f90` | General utilities |
@@ -217,7 +219,9 @@ Bonded partners (1-2, 1-3, 1-4) are kept out of the neighbor lists through per-a
 - Key: use the `fftw_mpi_execute_*` routines (not `fftw_execute_*`) for MPI plans — the serial new-array execute silently produces zeros on MPI plans.
 
 ### Pair kernels (`forces_avx.c`)
-Four C kernels, all called from `compute_forces_pair` in `forces.f90`:
+Non-bonded forces (force class 5) are computed by `compute_forces_nonbonded` in `forces.f90`, which is what `nve_run`, `mtk_init` and `scatter_positions` call. It zeroes the work arrays `pair_ax/ay/az` and `ePot(5)`, calls `compute_forces_pair` (the pair styles of `"Pair potential"`) and then `compute_forces_threebody` (the styles of `"Three-body potential"`, see below), calls `ghost_force_reverse` once for both, and copies the local part to column 5 of `ax/ay/az`. The two routines only add to the work arrays and the energy; neither can be called on its own.
+
+Five C kernels, all called from `compute_forces_pair`:
 
 | Function | Style | Tables |
 |----------|-------|--------|
@@ -238,30 +242,39 @@ Outer loop over local atoms; inner loop over neighbors. Every pair, local–loca
 
 **Cross-boundary pairs are computed once** (reverse communication):
 - `nlist_create` lists a local–ghost pair on one rank only, chosen from the global IDs so that both sides agree without communication: the atom with the smaller ID lists the pair if the sum of the IDs is even, the other one if it is odd. An atom and its own periodic image are told apart by position. The rule also holds when a rank is its own neighbor (1 rank, or one domain along a dimension).
-- `compute_forces_pair` gives the kernels the work arrays `pair_ax/ay/az` (`forces.f90`), which cover local and ghost slots, then calls `ghost_force_reverse` (`mpi_domain.f90`) and copies the local part to column 5 of `ax/ay/az`.
+- The kernels get the work arrays `pair_ax/ay/az` (`forces.f90`), which cover local and ghost slots; `compute_forces_nonbonded` then calls `ghost_force_reverse` (`mpi_domain.f90`) and copies the local part to column 5 of `ax/ay/az`.
 - `ghost_force_reverse` is `ghost_update` run backwards with the same saved metadata: dimensions and hops in reverse order, the slots that received positions send forces (`real64`, through `exch_d`), and the atoms of `idx_lo`/`idx_hi` accumulate what comes back.
 - The full ghost shell is still needed on every side, because either rank may be the one that lists a pair.
 - Measured on SPC/E water (6000 atoms, 2×64-core EPYC, 10000 steps, 2026-12-08): 32.5 → 27.0 s at 8 ranks, 20.6 → 17.5 s at 16, 15.4 → 13.3 s at 24. With the r2c FFTs and single-precision grid messages on top: 25.4, 15.1 and 11.4 s.
 
-### mW water (`forces_mw` in `forces.f90`)
-Pair style `mw`: the monatomic water model of Molinero and Moore (J. Phys. Chem. B 113, 4008, 2009), one particle per molecule with the Stillinger-Weber two-body and three-body terms.
-- Force field: `{"Pair": ["mW","mW"], "pair_style": "mw"}` with optional `epsilon` (kcal/mol), `sigma` (Å) and `lambda`; the defaults are the mW values 6.189, 2.3925 and 23.15. The other constants (a = 1.8, γ = 1.2, cos θ0 = −1/3, A, B) are fixed. Everything is in `MW` (type `mw_object`) of the module `forcefield`. One atom type only; a second `mw` entry or a pair of two different types stops the program. An unknown `pair_style` now stops it too.
-- Input: `"Cutoff distance"` must be at least 1.8σ (4.3065 Å; start-up aborts otherwise) and can be exactly that; `"kspace": false`; charge 0.
-- **`list_mw` is a full list**, unlike the lists of the other styles: every mw neighbor of a local atom, local or ghost, within 1.8σ + skin is listed on that atom (`nlist_create`), because the three-body term needs all neighbors of the central atom. Its buffer is twice that of the half lists and `nlist_create` aborts if it overflows (the other lists have no such check).
-- `forces_mw` first collects, for each local atom, the neighbors inside the cutoff with their unit vector and exponential factor, then loops over pairs of them for the three-body term. The two-body term is computed once per pair: by the atom with the lower index for two local atoms, by the ID rule of `nlist_create` for a local atom and a ghost. All atoms of a pair or triplet get their force, in `pair_ax/ay/az`; `ghost_force_reverse` returns the ghost entries, as for the C kernels. Double precision, plain Fortran, not vectorised.
-- Neighbors closer than σ/100 to the cutoff are skipped: the exponentials are below e⁻¹⁰⁰ there and their products underflowed.
-- Checked 2026-12-21 on `examples/mW` (Apple M-series): energy against a brute-force sum over all pairs and triplets, to 5e-6 kcal/mol over 300 steps including rebuilds, on 1 and 4 ranks; forces at step 0 and a 200-step trajectory from zero velocities against LAMMPS; total-energy fluctuation 0.033, 0.12 and 0.54 kcal/mol at time steps of 2.5, 5 and 10 fs (2000 steps). 2000 steps take 2.2 s on 1 rank and 0.73 s on 4 (LAMMPS, 1 rank: 4.0 s).
-- The earlier `forces_mw` was wrong (it took triplets from a half list and dropped forces on ghost atoms) and was replaced.
+### Three-body potentials (`compute_forces_threebody` in `forces.f90`)
+A potential with three-body terms is not a pair style. It has its own section in `forcefield.json`, `"Three-body potential"`, with entries `{"style": ..., "Elements": [three type names], ...}`, read by `ReadThreeBodyPotential` (`forcefield.f90`). Styles: `sw3` and `tersoff`. `"Pair potential"` is optional (absent for a pure Tersoff system); a force field with neither section stops the program. Pair styles and three-body styles are independent: a pair of types can have a pair style (for example `lj`), a three-body style, both (mW: `sw2` and `sw3`) or neither.
+- **Neighbor list**: `nlist_create` routes each pair twice, independently. A pair whose two types are within `ThreeBody_rcut(type1,type2)` + skin goes into `list_3b`, a **full list**: every such neighbor of a local atom, local or ghost, is listed on that atom, because a three-body term needs all neighbors of the central atom. Then, if the pair has a pair style, it goes into that style's half list as before. `list_3b` has twice the buffer of the half lists and `nlist_create` aborts if it overflows (the half lists have no such check). `has_threebody` and `ThreeBody_rcut` (`forcefield`) are set by `FinishThreeBody`; without three-body styles the full list is not allocated and the reverse half of the pair loop is skipped.
+- Each rank computes the terms whose central atom is local and puts the forces on all atoms of the triplet, ghosts included, in `pair_ax/ay/az`; `ghost_force_reverse` returns the ghost entries. No ID rule is needed: a central atom is local on exactly one rank.
+- Start-up (`initial.f90`) aborts if `"Cutoff distance"` is below `maxval(ThreeBody_rcut)` (1.8σ for `sw3`, the largest R + D for `tersoff`) or below `SW2_rcut_max`; the ghost shell is only complete up to the cutoff.
 - `nlist%neigh_skin` is never set (it is zero); use `mtk%neigh_skin`.
-- Not done: three-body terms for more than one atom type (a general Stillinger-Weber style).
-- `lammps2mtk.py` converts `pair_style sw` (`set_sw`): it reads the potential file named in `pair_coeff * * file element ...`, writes `mw` for the one element with a three-body term and `sw2` for the other pairs, and stops if the file does not fit what the two styles fix (a, A, B, p, q; γ and cos θ0 for the three-body element; λ = 0 in every entry with another element). The cutoff of `input.json` is the largest 1.8σ. Checked: the files generated for `examples/mW` and `examples/mW_methane` give the same starting energies as the examples, and silicon (`Si.sw` of LAMMPS, units metal, 216 atoms) gives −21151.5954 kcal/mol in MD-MTK against −21151.5955 in LAMMPS. `mw` is therefore usable for any one-element Stillinger-Weber material with the standard a, γ, A, B, such as silicon.
+- A type cannot use both `sw3` and `tersoff`.
 
-Pair style `sw2` (`forces_sw2` in `forces.f90`) is the two-body term of the same form alone, for pairs without a three-body term: mW water with united-atom methane and methane with methane (Jacobson and Molinero, J. Phys. Chem. B 114, 7302, 2010).
-- Force field: `{"Pair": ["mW","M"], "pair_style": "sw2", "epsilon": 0.180, "sigma": 4.00}`; `epsilon` (kcal/mol) and `sigma` (Å) are required and are stored in `PairPotential%epsilon` and `%sigmasq`. A, B and a = 1.8 are those of `MW`. The methane values in `examples/mW_methane` (water–methane 0.180 and 4.00, methane–methane 0.340 and 4.08, mass 16.04) were written from memory of that paper and should be checked against it.
-- `"Cutoff distance"` must be at least 1.8 times the largest `sigma` of the `sw2` pairs (`SW2_rcut_max` in `forcefield`; 7.344 Å for methane); start-up aborts otherwise.
-- `list_sw2` is a half list like those of the C kernels (each pair once, also across rank boundaries), built to the cutoff of the input plus the skin. The full list `list_mw` still holds only the pairs of style `mw`, so the three-body loop of the water is not slowed down by the methane.
-- `forces_sw2`: double precision Fortran, forces on both atoms into `pair_ax/ay/az`, ghost entries returned by `ghost_force_reverse`; pairs closer than σ/100 to their cutoff are skipped as in `forces_mw`.
-- Checked 2026-12-21 on `examples/mW_methane`: energy against a brute-force sum to 1e-5 kcal/mol over 600 steps on 1 and 4 ranks; one-step displacements from rest against the LAMMPS forces, for water and for methane, to the rounding of the single-precision positions (1e-6 Å); total-energy fluctuation 0.037, 0.13 and 0.52 kcal/mol at 2.5, 5 and 10 fs. 2000 steps take 3.1 s on 1 rank and 0.81 s on 4 (LAMMPS, 1 rank: 9.1 s).
+**mW water: `sw2` + `sw3`.** The monatomic water model of Molinero and Moore (J. Phys. Chem. B 113, 4008, 2009) is the Stillinger-Weber form, split between the two sections:
+- Two-body term, pair style `sw2` (`forces_sw2`, called by `compute_forces_pair`): `{"Pair": ["mW","mW"], "pair_style": "sw2", "epsilon": 6.189, "sigma": 2.3925}`; `epsilon` (kcal/mol) and `sigma` (Å) are required. They are kept in double precision in `SW2_epsilon` (internal unit) and `SW2_sigma` of `forcefield`; taking σ from the single-precision `PairPotential%sigmasq` changed the mW energy by 0.0005 kcal/mol. `list_sw2` is a half list (each pair once, ID rule across rank boundaries); a pair is listed only within its own cutoff 1.8σ plus the skin, not the cutoff of the input. Pairs closer than σ/100 to their cutoff are skipped: the exponential is below e⁻¹⁰⁰ there.
+- Three-body term, style `sw3` (`forces_sw3`): `{"style": "sw3", "Elements": ["mW","mW","mW"], "lambda": 23.15}`; the three names must be the same type and there can be one `sw3` entry only. `lambda` is required; `epsilon` and `sigma` default to those of the `sw2` pair of that type and can be given instead. Stored in `SW3` (type `sw3_object`). `forces_sw3` collects, for each local atom of that type, the neighbors of that type inside 1.8σ with unit vector and exponential factor, then loops over pairs of them.
+- The constants a = 1.8, γ = 1.2, cos θ0 = −1/3, A and B are parameters of `forcefield` (`SW_acut`, `SW_gamma`, `SW_costheta0`, `SW_bigA`, `SW_bigB`; the names avoid `SW_a`/`SW_A`, which Fortran cannot tell apart).
+- `sw2` alone serves pairs without a three-body term: mW water with united-atom methane and methane with methane (Jacobson and Molinero, J. Phys. Chem. B 114, 7302, 2010). The methane values in `examples/mW_methane` (water–methane 0.180 and 4.00, methane–methane 0.340 and 4.08, mass 16.04) were written from memory of that paper and should be checked against it.
+- The earlier pair style `mw` (one routine `forces_mw` for both terms, parameters in `MW`) no longer exists; an input with `"pair_style": "mw"` stops with "unknown pair_style".
+- Checked 2026-12-23 after the split (Apple M-series): step-0 energies as in the list above, identical on 1 and 4 ranks; energy against a brute-force sum over all pairs and triplets to 3e-6 kcal/mol (`mW`, 300 steps) and 1e-6 (`mW_methane`, 600 steps), including rebuilds and `set_positions`, on 1 and 4 ranks; total energy conserved over 2000 steps of 5 fs. Not repeated from 2026-12-21 (single routine): forces against LAMMPS, and the fluctuation at three time steps (0.033, 0.12 and 0.54 kcal/mol at 2.5, 5 and 10 fs for mW).
+- Timing, 2000 steps: `mW` 2.6 s on 1 rank and 0.80 s on 4 (2.2 and 0.73 s with the single routine, which shared distances and exponentials between the two terms; LAMMPS, 1 rank: 4.0 s). `mW_methane` 3.05 s and 0.91 s (3.1 and 0.81 s before; LAMMPS 9.1 s).
+- `mW` with these two styles is usable for any one-element Stillinger-Weber material with the standard a, γ, A, B, such as silicon.
+
+**Tersoff (`forces_tersoff`).** The LAMMPS form of `pair_style tersoff`, for any number of elements:
+E = ½ Σ_i Σ_j f_C(r_ij) [A exp(−λ1 r_ij) − b_ij B exp(−λ2 r_ij)], b_ij = (1 + βⁿ ζ_ijⁿ)^(−1/2n), ζ_ij = Σ_k f_C(r_ik) g(θ_ijk) exp[λ3ᵐ (r_ij − r_ik)ᵐ], g = γ (1 + c²/d² − c²/(d² + (cos θ0 − cos θ)²)); f_C falls from 1 to 0 between R − D and R + D as ½ − ½ sin(π(r − R)/2D).
+- One entry per ordered triplet of types, as in a LAMMPS potential file: `{"style": "tersoff", "Elements": [i, j, k], "m", "gamma", "lambda3", "c", "d", "costheta0", "n", "beta", "lambda2", "B", "cutoff_R", "cutoff_D", "lambda1", "A"}`. A and B are in kcal/mol; `m` is 1 or 3. The cutoff keys are not `R` and `D` because the JSON keys are read without regard to case and `D` would be `d`. Stored in `Tersoff%p(i,j,k)` (type `tersoff_param`; the components are `Rc`, `Dc` for the same reason). The two-body parameters of a pair i–j are those of the entry (i, j, j); n, β, λ2, B, λ1, A of an entry with j ≠ k are not used. Every triplet of the types that appear in a `tersoff` entry must be given.
+- For each local atom i and each neighbor j the routine computes half the repulsion of the pair (the other half comes with j as the central atom) and ½ b_ij f_A, with ζ_ij summed over the other neighbors k; i, j and every k get their force. The limiting forms of b_ij for large and small βζ (`c1`..`c4`) and the cap of ±69.0776 on the exponent in ζ are those of LAMMPS. Double precision, plain Fortran, not vectorised.
+- Checked 2026-12-23 against LAMMPS (`lmp` 10 Sep 2025; Apple M-series) on 512-atom diamond Si (`Si.tersoff`, m = 3) and zincblende SiC (`SiC.tersoff`, two elements), random displacements up to 0.15 Å: starting energy to 1e-8 relative (the digits of the eV conversion); one-step displacements from rest against the LAMMPS forces to 1.3e-6 Å (the rounding of the positions); potential energy along 200 steps from rest to 2e-5 eV, and for SiC along 2000 steps to 1e-4 eV; the same numbers on 1 and 4 ranks. Total-energy fluctuation for Si: 0.021, 0.070 and 0.26 kcal/mol at 0.5, 1 and 2 fs.
+- SiC with `SiC.tersoff` conserves energy poorly (drift of 0.9 kcal/mol in 2000 steps of 1 fs at 300 K), and LAMMPS shows the same drift step for step: second neighbors at 3.08 Å move in and out of the Si–Si switching range (2.7 to 3.0 Å), where f_C has a discontinuous second derivative. It is a property of the potential.
+- `examples/Si_tersoff`: 2000 steps take 0.60 s on 1 rank and 0.30 s on 4 (LAMMPS, 1 rank: 0.70 s).
+- Not done: the variants `tersoff/mod`, `tersoff/zbl`; a non-cubic box (the code has cubic boxes only); the virial.
+
+`lammps2mtk.py` converts both LAMMPS styles from the potential file named in `pair_coeff * * file element ...` (`potential_file`, shared by `set_sw` and `set_tersoff`). `sw`: every pair becomes `sw2` and the one element with a three-body term gets an `sw3` entry; it stops if the file does not fit what the two styles fix (a, A, B, p, q; γ and cos θ0 for the three-body element; λ = 0 in every entry with another element); the cutoff of `input.json` is the largest 1.8σ. `tersoff`: one entry per triplet of atom types, A and B converted from eV with units metal, no `"Pair potential"` section, cutoff the largest R + D. Checked 2026-12-23: the files generated from the LAMMPS inputs of `examples/mW`, `examples/mW_methane`, `examples/Si_tersoff` and the SiC test give the starting energies quoted here. Silicon with `Si.sw` (units metal, 216 atoms) gave −21151.5954 kcal/mol against −21151.5955 in LAMMPS with the earlier `mw` output (2026-12-21); not repeated.
 
 The MDF taper applies a smooth polynomial to zero the potential between `r_mdf` and `rcut`:
 `fx = (1-x)³(1+3x+6x²)`, `x = (r-r_mdf)/(rcut-r_mdf)`, applied to both U and F.

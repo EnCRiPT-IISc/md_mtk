@@ -931,7 +931,7 @@ contains
     call mtk%compute_forces_angle
     call mtk%compute_forces_dihedral
     call mtk%compute_forces_improper
-    call mtk%compute_forces_pair
+    call mtk%compute_forces_nonbonded
     if(mtk%kspace)call mtk%compute_forces_spme4
 
   end subroutine scatter_positions

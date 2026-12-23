@@ -87,7 +87,9 @@ module mtk_class
     procedure, private :: settle_positions
     procedure, private :: settle_velocities
     procedure, private :: rigid_start_velocities
+    procedure, private :: compute_forces_nonbonded
     procedure, private :: compute_forces_pair
+    procedure, private :: compute_forces_threebody
     procedure, private :: compute_forces_spme4
     procedure, private :: compute_forces_bond
     procedure, private :: compute_forces_angle
@@ -122,8 +124,8 @@ module mtk_class
     real(pr), allocatable :: cx(:), cy(:), cz(:)
 
     real(pr) :: neigh_skin, rskin, rskinsq
-    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_mw,Total_sw2
-    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_mw,list_sw2
+    integer, dimension(:), allocatable :: Total_lj,Total_buck,Total_lj_mdf,Total_buck_mdf,Total_coul,Total_sw2,Total_3b
+    integer, dimension(:,:), allocatable :: list_lj,list_buck,list_lj_mdf,list_buck_mdf,list_coul,list_sw2,list_3b
     real(pr), dimension(:), allocatable :: dx,dy,dz
 
     !** Pairs excluded from the neighbor lists (1-2, 1-3 and 1-4 bonded partners), by
@@ -366,9 +368,17 @@ module mtk_class
       integer, intent(out) :: n_mol
     end subroutine mtk_molecules
 
+    module subroutine compute_forces_nonbonded(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_nonbonded
+
     module subroutine compute_forces_pair(mtk)
       class(mtk_object), intent(inout) :: mtk
     end subroutine compute_forces_pair
+
+    module subroutine compute_forces_threebody(mtk)
+      class(mtk_object), intent(inout) :: mtk
+    end subroutine compute_forces_threebody
 
     module subroutine compute_forces_spme4(mtk)
       class(mtk_object), intent(inout) :: mtk
@@ -429,7 +439,7 @@ module mtk_class
   private :: rigid_init, rigid_place, rigid_report, build_rigid_local
   private :: settle_positions, settle_velocities, rigid_start_velocities, constrain_velocities
   private :: build_bonded_list, Initialize_spme4, spme_set_box, mtk_molecules, set_box, box_range
-  private :: compute_forces_pair, compute_forces_spme4, compute_forces_bond
+  private :: compute_forces_nonbonded, compute_forces_pair, compute_forces_threebody, compute_forces_spme4, compute_forces_bond
   private :: compute_forces_angle, compute_forces_dihedral, compute_forces_improper
   private :: nlist_init, nlist_set_cells, nlist_create, nlist_update
 

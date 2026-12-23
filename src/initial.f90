@@ -5,7 +5,7 @@ submodule(mtk_class) initial
   use consts, only: lstrlen, TO_KCAL
   use random, only: SetRandomNumberSeed
   use utils, only: InputFileError
-  use forcefield, only: ReadForcefield, Mass, MW, SW2_rcut_max
+  use forcefield, only: ReadForcefield, Mass, SW2_rcut_max, ThreeBody_rcut
   implicit none
 
 contains
@@ -44,15 +44,16 @@ contains
     call mtk%build_rigid_local
     call mtk%check_bonded_ghosts
 
-    !** mW water and sw2 pairs: the lists must reach their cutoffs (1.8 sigma)
-    if(MW%used .and. mtk%rcut < real(MW%rcut,pr)*(1._pr-1.e-6_pr))then
-      if(myrank == 0)write(error_unit,'(a,f8.4,a)') &
-        ' pair_style mw: "Cutoff distance" must be at least ',MW%rcut,' A (1.8 sigma)'
-      call MPI_Abort(MPI_Communicator,1,ierr)
-    end if
+    !** sw2 pairs and three-body styles: the lists must reach their cutoffs
     if(mtk%rcut < real(SW2_rcut_max,pr)*(1._pr-1.e-6_pr))then
       if(myrank == 0)write(error_unit,'(a,f8.4,a)') &
         ' pair_style sw2: "Cutoff distance" must be at least ',SW2_rcut_max,' A (1.8 times the largest sigma)'
+      call MPI_Abort(MPI_Communicator,1,ierr)
+    end if
+    if(mtk%rcut < real(maxval(ThreeBody_rcut),pr)*(1._pr-1.e-6_pr))then
+      if(myrank == 0)write(error_unit,'(a,f8.4,a)') &
+        ' "Three-body potential": "Cutoff distance" must be at least ',maxval(ThreeBody_rcut), &
+        ' A (1.8 sigma for sw3, R+D for tersoff)'
       call MPI_Abort(MPI_Communicator,1,ierr)
     end if
 
@@ -86,7 +87,7 @@ contains
     call mtk%compute_forces_dihedral
     call mtk%compute_forces_improper
     !** Non-bonded Forces: steric + van der Waals + short_range ewald
-    call mtk%compute_forces_pair
+    call mtk%compute_forces_nonbonded
     !** Non-bonded Forces: long_range ewald using spme
     if(mtk%kspace)call mtk%compute_forces_spme4
 

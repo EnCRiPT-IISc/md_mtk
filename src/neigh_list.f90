@@ -2,7 +2,8 @@ submodule(mtk_class) neigh_list
   use, intrinsic :: iso_fortran_env, only: error_unit
   use mpi_f08, only: MPI_Allreduce, MPI_LOGICAL, MPI_LOR
   use consts, only: PI
-  use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_SW2, PAIR_MW, MW
+  use forcefield, only: PairPotential, PAIR_LJ, PAIR_LJ_MDF, PAIR_BUCK, PAIR_BUCK_MDF, PAIR_COUL, PAIR_SW2, &
+    has_threebody, ThreeBody_rcut, NumberOfAtomTypes, SW2_sigma, SW_acut
   implicit none
 
 contains
@@ -66,11 +67,12 @@ contains
         nlist%Total_sw2=0
         nlist%list_sw2=0
       end if
-      !** mw: a full list (see nlist_create), so twice the room of the half lists
-      if(any(PairPotential%pair_style == 'mw'))then
-        allocate(nlist%Total_mw(local_n), nlist%list_mw(2*max_buf,local_n))
-        nlist%Total_mw=0
-        nlist%list_mw=0
+      !** three-body styles: a full list (see nlist_create), so twice the room of the
+      !** half lists
+      if(has_threebody)then
+        allocate(nlist%Total_3b(local_n), nlist%list_3b(2*max_buf,local_n))
+        nlist%Total_3b=0
+        nlist%list_3b=0
       end if
 
       allocate(nlist%dx(local_n), nlist%dy(local_n), nlist%dz(local_n))
@@ -115,12 +117,13 @@ contains
     integer :: j, iy, iz, ixlo, ixhi
     integer :: inx, iny, inz
     integer :: atm, atm1, atm2
-    integer :: nc, ncell_tot, c, row, ntot, id1, id2, ne, ptype, mw_buf, ierr
+    integer :: nc, ncell_tot, c, row, ntot, id1, id2, ne, ptype, buf_3b, ierr
     real(pr) :: x1, y1, z1, lo, dmin, dz2, dyz2, xr, tol
-    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_mw
-    real(pr) :: rxij, ryij, rzij, rijsq, rmwsq
+    integer :: k_lj, k_lj_mdf, k_buck, k_buck_mdf, k_coul, k_sw2, k_3b
+    real(pr) :: rxij, ryij, rzij, rijsq
+    real(pr) :: r3bsq(NumberOfAtomTypes,NumberOfAtomTypes), rsw2sq(NumberOfAtomTypes,NumberOfAtomTypes)
     integer :: type1, type2
-    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul, has_sw2, has_mw
+    logical :: has_lj, has_lj_mdf, has_buck, has_buck_mdf, has_coul, has_sw2
 
     !** compute style flags once — never change at runtime
     has_lj      = any(PairPotential%pair_style == 'lj')
@@ -129,7 +132,6 @@ contains
     has_buck_mdf = any(PairPotential%pair_style == 'buck/mdf')
     has_coul     = any(PairPotential%pair_style == 'coul')
     has_sw2      = any(PairPotential%pair_style == 'sw2')
-    has_mw       = any(PairPotential%pair_style == 'mw')
 
     associate( &
       cell         => nlist%cell,         ncells       => nlist%ncells,       &
@@ -191,19 +193,25 @@ contains
       !** IDs is even, the other one if it is odd. An atom and its own periodic image
       !** are told apart by position. The force on the ghost goes back to its owner
       !** in ghost_force_reverse.
-      !** mw is the exception: its three-body term needs all the neighbors of the
-      !** central atom, so list_mw is a full list. Every mw neighbor of a local atom,
-      !** local or ghost, within the mw cutoff plus the skin is listed on that atom.
+      !** The three-body styles have a list of their own, list_3b, which is a full
+      !** list: their terms need all the neighbors of the central atom. Every atom,
+      !** local or ghost, within ThreeBody_rcut of the two types plus the skin is
+      !** listed on the local atom. This is decided independently of the pair lists, so
+      !** a pair of types can have a pair style and a three-body style.
       !** For each local atom the 5x5 rows of cells around it are scanned. A row whose
       !** cells are all further than rskin in y,z is skipped, and the x range of a row
       !** is cut to the cells the cutoff sphere can reach. Cells of a row are contiguous
       !** in the sorted arrays, so each row is one sweep. tol guards against rounding;
       !** the atom's own row and cell are always kept because binning clamps positions.
       tol=1.e-3_pr*cell
-      rmwsq=0._pr
-      if(has_mw)rmwsq=(real(MW%rcut,pr)+mtk%neigh_skin)**2
-      mw_buf=0
-      if(has_mw)mw_buf=size(nlist%list_mw,1)
+      !** an sw2 pair is listed up to its own cutoff (1.8 sigma of the pair) plus the skin
+      rsw2sq=(real(SW_acut*SW2_sigma,pr)+mtk%neigh_skin)**2
+      r3bsq=0._pr
+      buf_3b=0
+      if(has_threebody)then
+        where(ThreeBody_rcut > 0._dp)r3bsq=(real(ThreeBody_rcut,pr)+mtk%neigh_skin)**2
+        buf_3b=size(nlist%list_3b,1)
+      end if
       do atm1=1,nlocal
         x1=rx(atm1); y1=ry(atm1); z1=rz(atm1)
         inx=max(0,min(floor((x1+boxh)/cell),ncells-1))
@@ -213,7 +221,7 @@ contains
         ne=nexcl(id1)
         type1=AtomType(id1)   !** hoist: constant for entire inner loop
 
-        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_mw=0
+        k_lj=0; k_lj_mdf=0; k_buck=0; k_buck_mdf=0; k_coul=0; k_sw2=0; k_3b=0
         do iz=inz-2,inz+2
           dz2=0._pr
           if(iz /= inz)then
@@ -237,8 +245,8 @@ contains
             do j=cstart(row+ixlo)+1,cstart(row+ixhi+1)
               atm2=cidx(j)
               if(atm2 <= atm1)then
-                !** only the full list of mw takes pairs in both directions
-                if(.not. has_mw .or. atm2 == atm1)cycle
+                !** only the full list of the three-body styles takes pairs in both directions
+                if(.not. has_threebody .or. atm2 == atm1)cycle
               end if
               rxij=x1-cx(j)
               ryij=y1-cy(j)
@@ -251,19 +259,17 @@ contains
                 end if
                 id2=AtomId(atm2)
                 type2=AtomType(id2)
-                ptype=PairPotential%pair_type_idx(type1,type2)
-                if(ptype == PAIR_MW)then
-                  if(rijsq < rmwsq)then
-                    k_mw=k_mw+1
-                    if(k_mw > mw_buf)then
-                      write(error_unit,'(a,i0,a)')' neighbor list: more than ',mw_buf, &
-                        ' mw neighbors of one atom (density much higher than at the start ?)'
-                      call MPI_Abort(CART_COMM,1,ierr)
-                    end if
-                    nlist%list_mw(k_mw,atm1)=atm2
+                if(rijsq < r3bsq(type1,type2))then
+                  k_3b=k_3b+1
+                  if(k_3b > buf_3b)then
+                    write(error_unit,'(a,i0,a)')' neighbor list: more than ',buf_3b, &
+                      ' three-body neighbors of one atom (density much higher than at the start ?)'
+                    call MPI_Abort(CART_COMM,1,ierr)
                   end if
-                  cycle
+                  nlist%list_3b(k_3b,atm1)=atm2
                 end if
+                ptype=PairPotential%pair_type_idx(type1,type2)
+                if(ptype == 0)cycle
                 if(atm2 < atm1)cycle
                 if(atm2 > nlocal)then
                   if(id1 /= id2)then
@@ -293,8 +299,10 @@ contains
                   k_coul=k_coul+1
                   nlist%list_coul(k_coul,atm1)=atm2
                 case (PAIR_SW2)
-                  k_sw2=k_sw2+1
-                  nlist%list_sw2(k_sw2,atm1)=atm2
+                  if(rijsq < rsw2sq(type1,type2))then
+                    k_sw2=k_sw2+1
+                    nlist%list_sw2(k_sw2,atm1)=atm2
+                  end if
                 end select
               end if
             end do
@@ -306,7 +314,7 @@ contains
         if(has_buck_mdf)nlist%Total_buck_mdf(atm1)=k_buck_mdf
         if(has_coul)    nlist%Total_coul(atm1)=k_coul
         if(has_sw2)     nlist%Total_sw2(atm1)=k_sw2
-        if(has_mw)      nlist%Total_mw(atm1)=k_mw
+        if(has_threebody)nlist%Total_3b(atm1)=k_3b
         dx(atm1)=0._pr
         dy(atm1)=0._pr
         dz(atm1)=0._pr

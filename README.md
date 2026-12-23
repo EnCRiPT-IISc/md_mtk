@@ -11,8 +11,10 @@ It can be run as a program or called as a library from your own driver.
   vectorised kernels (AVX-512, SSE, NEON)
 - Harmonic bonds and angles, OPLS dihedrals, improper terms
 - Rigid three-site water (SETTLE)
-- mW monatomic water (Stillinger-Weber two-body and three-body terms; pair style `mw`),
-  also with united-atom methane (two-body style `sw2`)
+- Three-body potentials, given in their own section of `forcefield.json` and computed
+  after the pair potentials: Stillinger-Weber for mW monatomic water (pair style `sw2`
+  with the three-body style `sw3`), also with united-atom methane, and Tersoff
+  (style `tersoff`, one or more elements)
 - A library interface (`md_mtk` module) for driving the simulation from another program,
   for example for hybrid Monte Carlo
 - Neighbors of every atom within a chosen radius, available to the driver for structural
@@ -67,6 +69,7 @@ improper, pair and reciprocal-space energies, the kinetic energy and the total.
 | `examples/SPC_E` | 2000 rigid SPC/E water molecules |
 | `examples/mW` | 2000 mW (monatomic) water particles |
 | `examples/mW_methane` | 1900 mW water and 100 united-atom methane particles |
+| `examples/Si_tersoff` | 512 silicon atoms, Tersoff potential |
 
 Each folder also has a `lammps/` subfolder with the equivalent LAMMPS input, for comparison.
 
@@ -83,11 +86,13 @@ It asks for a name for each atom type. The supported styles and the conditions o
 LAMMPS files are listed at the top of the script.
 
 Pair styles it converts: `lj/cut`, `lj/cut/coul/long`, `lj/mdf`, `buck`, `buck/coul/long`,
-`buck/mdf` (also inside `hybrid` and `hybrid/overlay`), and `sw`. For `sw` it reads the
-potential file named in `pair_coeff`: the element with a three-body term becomes the
-MD-MTK style `mw`, and the other pairs the two-body style `sw2`. This covers mW water,
-mW water with united-atom methane, and one-element Stillinger-Weber materials with the
-standard constants, such as silicon.
+`buck/mdf` (also inside `hybrid` and `hybrid/overlay`), `sw` and `tersoff`. For the last
+two it reads the potential file named in `pair_coeff`. With `sw`, every pair becomes the
+two-body style `sw2` and the element with a three-body term gets an `sw3` entry in
+`"Three-body potential"`; this covers mW water, mW water with united-atom methane, and
+one-element Stillinger-Weber materials with the standard constants, such as silicon.
+With `tersoff`, every triplet of elements becomes a `tersoff` entry there, with the
+energies converted to kcal/mol.
 
 ## Using the library
 

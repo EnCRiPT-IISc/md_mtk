@@ -15,7 +15,7 @@ module forcefield
   integer :: NumberOfAtomTypes
   ! Integer codes for pair_type_idx: 1=lj, 2=lj/mdf, 3=buck, 4=buck/mdf, 5=coul
   integer, parameter :: PAIR_LJ=1, PAIR_LJ_MDF=2, PAIR_BUCK=3, PAIR_BUCK_MDF=4, PAIR_COUL=5
-  integer, parameter :: PAIR_SW2=6, PAIR_MW=7
+  integer, parameter :: PAIR_SW2=6
 
   type :: pair_potential_object
     character(len=strlen), dimension(:,:), allocatable :: pair_style
@@ -29,34 +29,62 @@ module forcefield
   end type pair_potential_object
   type(pair_potential_object) :: PairPotential
 
-  !** mW water (Molinero and Moore, J. Phys. Chem. B 113, 4008 (2009)): one particle per
-  !** molecule with the Stillinger-Weber potential
-  !**   phi2 = A eps [B (sigma/r)^4 - 1] exp(sigma/(r - a sigma))
-  !**   phi3 = lambda eps (cos(theta) - costheta0)^2 exp(gamma sigma/(r_ij - a sigma))
-  !**                                               exp(gamma sigma/(r_ik - a sigma))
-  !** epsilon, sigma and lambda can be set in the force-field file; the values here are
-  !** the defaults. One atom type only. epsilon is stored in the internal energy unit.
-  type :: mw_object
-    logical  :: used=.false.
-    integer  :: atype=0                      ! the atom type that interacts through mw
-    real(dp) :: epsilon=6.189_dp/TO_KCAL
-    real(dp) :: sigma=2.3925_dp
-    real(dp) :: lambda=23.15_dp
-    real(dp) :: gamma=1.2_dp
-    real(dp) :: a=1.8_dp
-    real(dp) :: costheta0=-1._dp/3._dp
-    real(dp) :: A2=7.049556277_dp            ! A of phi2
-    real(dp) :: B2=0.6022245584_dp           ! B of phi2
-    real(dp) :: rcut=1.8_dp*2.3925_dp        ! a*sigma
-  end type mw_object
-  type(mw_object) :: MW
-
-  !** sw2: the two-body term phi2 of the mW form alone (same A, B and a), with epsilon and
-  !** sigma of the pair in PairPotential%epsilon and %sigmasq. For pairs without a
-  !** three-body term, such as mW water with united-atom methane and methane with methane
-  !** (Jacobson and Molinero, J. Phys. Chem. B 114, 7302 (2010)).
-  !** SW2_rcut_max is the largest cutoff a*sigma of the sw2 pairs, 0 if there are none.
+  !** Stillinger-Weber form of mW water (Molinero and Moore, J. Phys. Chem. B 113, 4008
+  !** (2009)), split into its two terms:
+  !**   pair style sw2        phi2 = A eps [B (sigma/r)^4 - 1] exp(sigma/(r - a sigma))
+  !**   three-body style sw3  phi3 = lambda eps (cos(theta) - costheta0)^2
+  !**                                exp(gamma sigma/(r_ij - a sigma)) exp(gamma sigma/(r_ik - a sigma))
+  !** A, B, a, gamma and costheta0 are fixed. sw2 has epsilon and sigma of the pair of
+  !** types in SW2_epsilon and SW2_sigma; it is also the style of pairs without a
+  !** three-body term, such as mW water with united-atom methane (Jacobson and Molinero,
+  !** J. Phys. Chem. B 114, 7302 (2010)). SW2_rcut_max is the largest cutoff a*sigma of
+  !** the sw2 pairs, 0 if there are none.
+  real(dp), parameter :: SW_bigA=7.049556277_dp, SW_bigB=0.6022245584_dp, SW_acut=1.8_dp
+  real(dp), parameter :: SW_gamma=1.2_dp, SW_costheta0=-1._dp/3._dp
   real(dp) :: SW2_rcut_max=0._dp
+  !** epsilon (internal unit) and sigma of the sw2 pairs in double precision, 0 for other pairs
+  real(dp), dimension(:,:), allocatable :: SW2_epsilon, SW2_sigma
+
+  !============================================================================================================
+  !** three-body interactions ("Three-body potential" in the force-field file)
+  !** ThreeBody_rcut(t1,t2): atoms of types t1 and t2 closer than this are neighbors in a
+  !** three-body style and go into the full list of the neighbor list; 0 if they are not.
+
+  !** sw3: one atom type; epsilon in the internal energy unit
+  type :: sw3_object
+    logical  :: used=.false.
+    integer  :: atype=0
+    real(dp) :: epsilon=0._dp, sigma=0._dp, lambda=0._dp
+    real(dp) :: rcut=0._dp                   ! a*sigma
+  end type sw3_object
+  type(sw3_object) :: SW3
+
+  !** tersoff, in the form of LAMMPS (pair_style tersoff):
+  !**   E = 1/2 sum_i sum_j fC(r_ij) [A exp(-lambda1 r_ij) - b_ij B exp(-lambda2 r_ij)]
+  !**   b_ij = (1 + beta^n zeta_ij^n)^(-1/2n)
+  !**   zeta_ij = sum_k fC(r_ik) g(theta_ijk) exp[lambda3^m (r_ij - r_ik)^m]
+  !**   g(theta) = gamma (1 + c^2/d^2 - c^2/(d^2 + (costheta0 - cos(theta))^2))
+  !**   fC = 1 below R-D, 0 above R+D, 1/2 - 1/2 sin(pi/2 (r-R)/D) between
+  !** One set of parameters for each ordered triplet of types (i, j, k), i the central atom:
+  !** p(i,j,j) holds the two-body parameters of the pair i-j, p(i,j,k) those of the term of
+  !** atom k in zeta_ij. A and B are stored in the internal energy unit.
+  type :: tersoff_param
+    logical  :: set=.false.
+    integer  :: m=3
+    real(dp) :: gamma=0, lambda3=0, c=0, d=1, costheta0=0, n=1, beta=0, lambda2=0, B=0
+    real(dp) :: Rc=0, Dc=1, lambda1=0, A=0   ! Rc, Dc: R and D of the cutoff function
+    real(dp) :: cut=0, cutsq=0               ! R+D
+    real(dp) :: c1=0, c2=0, c3=0, c4=0       ! limits of beta*zeta for the forms of b_ij
+  end type tersoff_param
+  type :: tersoff_object
+    logical :: used=.false.
+    logical, allocatable :: is_type(:)       ! atom types that interact through tersoff
+    type(tersoff_param), allocatable :: p(:,:,:)
+  end type tersoff_object
+  type(tersoff_object) :: Tersoff
+
+  logical :: has_threebody=.false.
+  real(dp), dimension(:,:), allocatable :: ThreeBody_rcut
 
   !============================================================================================================
   !** bonded interaction
@@ -77,7 +105,10 @@ module forcefield
 
   !============================================================================================================
 
+  !============================================================================================================
+
   private :: pair_potential_object, bond_potential_object
+  private :: ReadThreeBodyPotential
   private :: ReadPairPotential, ReadBondPotential, ReadAnglePotential, ReadDihedralPotential, ReadImproperPotential
 contains
 
@@ -110,6 +141,12 @@ contains
     allocate(Mass(ntypes), MassInv(ntypes), Charge(ntypes))
 
     allocate(PairPotential%pair_style(ntypes,ntypes))
+    PairPotential%pair_style=''
+    allocate(ThreeBody_rcut(ntypes,ntypes))
+    ThreeBody_rcut=0._dp
+    allocate(SW2_epsilon(ntypes,ntypes), SW2_sigma(ntypes,ntypes))
+    SW2_epsilon=0._dp
+    SW2_sigma=0._dp
     allocate(PairPotential%pair_type_idx(ntypes,ntypes))
     PairPotential%pair_type_idx=0
     !** lj
@@ -143,10 +180,12 @@ contains
       if(.not. is_found)call InputFileError(tag,forcefield_file)
     end do
     
+    !** the pair potentials; the section can be left out if all interactions are in
+    !** "Three-body potential"
     tag="Pair potential"
     call jCore%get(p0,tag,p1,is_found)
-    if(.not. is_found)call InputFileError(tag,forcefield_file)
-    call jCore%info(p1,n_children=n_entries)
+    n_entries=0
+    if(is_found)call jCore%info(p1,n_children=n_entries)
     do i=1,n_entries
       call jCore%get_child(p1,i,p2)
 
@@ -159,6 +198,21 @@ contains
       end do
       call ReadPairPotential(jCore,p2,pair)
     end do
+
+    tag="Three-body potential"
+    call jCore%get(p0,tag,p1,is_found)
+    if(is_found)then
+      call jCore%info(p1,n_children=n_entries)
+      do i=1,n_entries
+        call jCore%get_child(p1,i,p2)
+        call ReadThreeBodyPotential(jCore,p2)
+      end do
+      call FinishThreeBody
+    end if
+    if(.not. has_threebody .and. .not. any(PairPotential%pair_type_idx /= 0))then
+      write(error_unit,'(2a)')'no "Pair potential" and no "Three-body potential" in ',trim(forcefield_file)
+      stop
+    end if
 
     tag="Bond potential"
     call jCore%get(p0,tag,p1,is_found)
@@ -242,6 +296,147 @@ contains
   end subroutine ReadForcefield
 
   !=============================================================================
+  !** One entry of "Three-body potential": {"style": "sw3" or "tersoff", "Elements": [three
+  !** atom-type names, the central atom first], parameters}.
+  subroutine ReadThreeBodyPotential(jCore,p)
+    type(json_core), intent(inout) :: jCore
+    type(json_value), pointer      :: p
+
+    logical :: is_found
+    character(len=:), allocatable :: style
+    character(len=10), allocatable :: elem(:)
+    integer :: t(3), k, atype
+    real(dp) :: val
+    type(tersoff_param) :: q
+
+    call jCore%get(p,"style",style,is_found)
+    if(.not. is_found)call stop_threebody('an entry has no "style"')
+    call jCore%get(p,"Elements",elem,is_found)
+    if(.not. is_found)call stop_threebody('an entry has no "Elements"')
+    if(size(elem) /= 3)call stop_threebody('"Elements" must name three atom types')
+    t=0
+    do k=1,3
+      do atype=1,NumberOfAtomTypes
+        if(trim(Name(atype)) == trim(elem(k)))t(k)=atype
+      end do
+      if(t(k) == 0)call stop_threebody('unknown atom type in "Elements": '//trim(elem(k)))
+    end do
+
+    select case(trim(style))
+    case ('sw3')
+      !** three-body Stillinger-Weber term among atoms of one type. lambda is required;
+      !** epsilon (kcal/mol) and sigma (A) default to those of the sw2 pair of that type
+      if(t(2) /= t(1) .or. t(3) /= t(1))call stop_threebody('sw3: the three elements must be the same atom type')
+      if(SW3%used)call stop_threebody('sw3: only one atom type can use it')
+      SW3%used=.true.
+      SW3%atype=t(1)
+      call jCore%get(p,"lambda",val,is_found)
+      if(.not. is_found)call stop_threebody('sw3: "lambda" is required')
+      SW3%lambda=val
+      SW3%epsilon=SW2_epsilon(t(1),t(1))
+      SW3%sigma=SW2_sigma(t(1),t(1))
+      call jCore%get(p,"epsilon",val,is_found)
+      if(is_found)SW3%epsilon=val/TO_KCAL
+      call jCore%get(p,"sigma",val,is_found)
+      if(is_found)SW3%sigma=val
+      if(SW3%sigma <= 0._dp)call stop_threebody( &
+        'sw3: give "epsilon" and "sigma", or an sw2 entry for this atom type in "Pair potential"')
+      SW3%rcut=SW_acut*SW3%sigma
+
+    case ('tersoff')
+      if(.not. Tersoff%used)then
+        Tersoff%used=.true.
+        allocate(Tersoff%is_type(NumberOfAtomTypes))
+        Tersoff%is_type=.false.
+        allocate(Tersoff%p(NumberOfAtomTypes,NumberOfAtomTypes,NumberOfAtomTypes))
+      end if
+      if(Tersoff%p(t(1),t(2),t(3))%set)call stop_threebody('tersoff: the triplet '// &
+        trim(elem(1))//' '//trim(elem(2))//' '//trim(elem(3))//' is given twice')
+      Tersoff%is_type(t)=.true.
+      q%set=.true.
+      call tersoff_get("m",val);         q%m=nint(val)
+      if(abs(val-1._dp) > 1.e-6_dp .and. abs(val-3._dp) > 1.e-6_dp)call stop_threebody('tersoff: m must be 1 or 3')
+      call tersoff_get("gamma",q%gamma)
+      call tersoff_get("lambda3",q%lambda3)
+      call tersoff_get("c",q%c)
+      call tersoff_get("d",q%d)
+      call tersoff_get("costheta0",q%costheta0)
+      call tersoff_get("n",q%n)
+      call tersoff_get("beta",q%beta)
+      call tersoff_get("lambda2",q%lambda2)
+      call tersoff_get("B",q%B)
+      call tersoff_get("cutoff_R",q%Rc)
+      call tersoff_get("cutoff_D",q%Dc)
+      call tersoff_get("lambda1",q%lambda1)
+      call tersoff_get("A",q%A)
+      if(q%c < 0._dp .or. q%d < 0._dp .or. q%n < 0._dp .or. q%beta < 0._dp .or. q%lambda2 < 0._dp .or. &
+         q%B < 0._dp .or. q%Rc < 0._dp .or. q%Dc < 0._dp .or. q%Dc > q%Rc .or. q%lambda1 < 0._dp .or. q%A < 0._dp) &
+        call stop_threebody('tersoff: a parameter of '//trim(elem(1))//' '//trim(elem(2))//' '//trim(elem(3))// &
+                            ' is out of range')
+      q%A=q%A/TO_KCAL
+      q%B=q%B/TO_KCAL
+      q%cut=q%Rc+q%Dc
+      q%cutsq=q%cut**2
+      !** limits used by b_ij, as in LAMMPS
+      if(q%n > 0._dp)then
+        q%c1=(2._dp*q%n*1.e-16_dp)**(-1._dp/q%n)
+        q%c2=(2._dp*q%n*1.e-8_dp)**(-1._dp/q%n)
+        q%c3=1._dp/q%c2
+        q%c4=1._dp/q%c1
+      end if
+      Tersoff%p(t(1),t(2),t(3))=q
+
+    case default
+      call stop_threebody('unknown style: '//trim(style))
+    end select
+
+  contains
+    subroutine tersoff_get(key,value)
+      character(len=*), intent(in) :: key
+      real(dp), intent(out) :: value
+      logical :: found
+      call jCore%get(p,key,value,found)
+      if(.not. found)call stop_threebody('tersoff: "'//key//'" is missing for '// &
+        trim(elem(1))//' '//trim(elem(2))//' '//trim(elem(3)))
+    end subroutine tersoff_get
+  end subroutine ReadThreeBodyPotential
+
+  subroutine stop_threebody(message)
+    character(len=*), intent(in) :: message
+    write(error_unit,'(2a)')'"Three-body potential": ',message
+    stop
+  end subroutine stop_threebody
+
+  !** After all entries are read: checks and the table of list ranges
+  subroutine FinishThreeBody
+    integer :: i, j, k
+
+    if(SW3%used)then
+      ThreeBody_rcut(SW3%atype,SW3%atype)=SW3%rcut
+      if(Tersoff%used)then
+        if(Tersoff%is_type(SW3%atype))call stop_threebody('an atom type cannot use both sw3 and tersoff')
+      end if
+    end if
+    if(Tersoff%used)then
+      do i=1,NumberOfAtomTypes
+        if(.not. Tersoff%is_type(i))cycle
+        do j=1,NumberOfAtomTypes
+          if(.not. Tersoff%is_type(j))cycle
+          do k=1,NumberOfAtomTypes
+            if(.not. Tersoff%is_type(k))cycle
+            if(.not. Tersoff%p(i,j,k)%set)call stop_threebody('tersoff: no entry for the triplet '// &
+              trim(Name(i))//' '//trim(Name(j))//' '//trim(Name(k)))
+            !** r_ij is tested against the cutoff of (i,j,j), r_ik against that of (i,j,k)
+            ThreeBody_rcut(i,k)=max(ThreeBody_rcut(i,k),Tersoff%p(i,j,k)%cut)
+            ThreeBody_rcut(k,i)=max(ThreeBody_rcut(k,i),Tersoff%p(i,j,k)%cut)
+          end do
+        end do
+      end do
+    end if
+    has_threebody=any(ThreeBody_rcut > 0._dp)
+  end subroutine FinishThreeBody
+
+  !=============================================================================
   subroutine ReadPairPotential(jCore,p,pair)
     type(json_core), intent(inout)           :: jCore
     type(json_value), pointer                :: p
@@ -277,36 +472,19 @@ contains
     case ('coul')
       ! pure Coulomb — q1q2 already computed below; no extra parameters
     case ('sw2')
-      call jCore%get(p,"sigma",sigma,is_found)
-      if(is_found)call jCore%get(p,"epsilon",epsilon,is_found)
+      call jCore%get(p,"sigma",val,is_found)
+      if(is_found)then
+        SW2_sigma(pair(1),pair(2))=val
+        SW2_sigma(pair(2),pair(1))=val
+        call jCore%get(p,"epsilon",val,is_found)
+      end if
       if(.not. is_found)then
         write(error_unit,'(a)')'pair_style sw2: "epsilon" and "sigma" are required'
         stop
       end if
-      PairPotential%sigmasq(pair(1),pair(2))=sigma**2
-      PairPotential%sigmasq(pair(2),pair(1))=sigma**2
-      PairPotential%epsilon(pair(1),pair(2))=epsilon/TO_KCAL
-      PairPotential%epsilon(pair(2),pair(1))=epsilon/TO_KCAL
-      SW2_rcut_max=max(SW2_rcut_max,MW%a*real(sigma,dp))
-    case ('mw')
-      !** mW water: optional epsilon (kcal/mol), sigma (A) and lambda; defaults in MW
-      if(pair(1) /= pair(2))then
-        write(error_unit,'(a)')'pair_style mw: the two atoms of the pair must be of the same type'
-        stop
-      end if
-      if(MW%used)then
-        write(error_unit,'(a)')'pair_style mw: only one atom type can use it'
-        stop
-      end if
-      MW%used=.true.
-      MW%atype=pair(1)
-      call jCore%get(p,"epsilon",val,is_found)
-      if(is_found)MW%epsilon=val/TO_KCAL
-      call jCore%get(p,"sigma",val,is_found)
-      if(is_found)MW%sigma=val
-      call jCore%get(p,"lambda",val,is_found)
-      if(is_found)MW%lambda=val
-      MW%rcut=MW%a*MW%sigma
+      SW2_epsilon(pair(1),pair(2))=val/TO_KCAL
+      SW2_epsilon(pair(2),pair(1))=val/TO_KCAL
+      SW2_rcut_max=max(SW2_rcut_max,SW_acut*SW2_sigma(pair(1),pair(2)))
     case default
       write(error_unit,'(2a)')'unknown pair_style in the force-field file: ',trim(string)
       stop
@@ -325,8 +503,6 @@ contains
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_COUL
     case ('sw2');      PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_SW2
                        PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_SW2
-    case ('mw');       PairPotential%pair_type_idx(pair(1),pair(2))=PAIR_MW
-                       PairPotential%pair_type_idx(pair(2),pair(1))=PAIR_MW
     end select
     !** coul
     PairPotential%q1q2(pair(1),pair(2))=K_COULOMB*Charge(pair(1))*Charge(pair(2))

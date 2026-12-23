@@ -1,0 +1,22 @@
+# Silicon, Tersoff potential: 512 atoms, diamond lattice with random displacements.
+# Counterpart of ../input.json, ../forcefield.json and ../config.json.
+
+units           metal
+atom_style      atomic
+boundary        p p p
+
+read_data       data.lmp
+
+pair_style      tersoff
+pair_coeff      * * Si.tersoff Si
+
+neighbor        1.0 bin
+velocity        all create 300.0 243 mom yes rot no
+
+timestep        0.001
+fix             1 all nve
+
+thermo_style    custom step pe ke etotal
+thermo_modify   format float %.6f
+thermo          100
+run             2000

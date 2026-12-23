@@ -1,0 +1,7 @@
+{
+"Atom type"            : [{"Name" : "Si", "Mass" : 28.0855, "Charge" : 0.0}],
+"Three-body potential" : [{"style": "tersoff", "Elements": ["Si", "Si", "Si"],
+                           "m": 3, "gamma": 1.0, "lambda3": 1.3258, "c": 4.8381, "d": 2.0417, "costheta0": 0.0,
+                           "n": 22.956, "beta": 0.33675, "lambda2": 1.3258, "B": 2199.3536444,
+                           "cutoff_R": 3.0, "cutoff_D": 0.2, "lambda1": 3.2394, "A": 75285.7710556}]
+}

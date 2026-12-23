@@ -95,7 +95,7 @@ contains
           if(mod(iter_r,respa(2))==0)call mtk%compute_forces_angle
           if(mod(iter_r,respa(3))==0)call mtk%compute_forces_dihedral
           if(mod(iter_r,respa(4))==0)call mtk%compute_forces_improper
-          if(mod(iter_r,respa(5))==0)call mtk%compute_forces_pair
+          if(mod(iter_r,respa(5))==0)call mtk%compute_forces_nonbonded
           if(mod(iter_r,respa(6))==0 .and. kspace)call mtk%compute_forces_spme4
 
           !** 2nd part of velocity verlet
