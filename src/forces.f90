@@ -1111,18 +1111,19 @@ contains
   subroutine forces_sw3(mtk)
     type(mtk_object), intent(inout) :: mtk
 
-    integer :: i, j, k, a, b, nn, ja, jb
+    integer :: i, j, k, a, b, nn
     real(dp) :: xi, yi, zi, ddx, ddy, ddz, rsq, r, rinv, rc, rcsq, minv
     real(dp) :: sig, gs, lam_eps, c0
-    real(dp) :: g, cs, dc, h, hc, hra, hrb, fax, fay, faz, fbx, fby, fbz, e3
+    real(dp) :: g, cs, dc, h, hc, hra, hrb, e3
+    real(dp) :: uxa, uya, uza, ria, ega, dega, sax, say, saz, six, siy, siz
     integer,  allocatable, save :: nj(:)
-    real(dp), allocatable, save :: ux(:), uy(:), uz(:), rr(:), eg(:), deg(:)
+    real(dp), allocatable, save :: ux(:), uy(:), uz(:), ri(:), eg(:), deg(:), fnx(:), fny(:), fnz(:)
 
     associate(rx=>mtk%rx, ry=>mtk%ry, rz=>mtk%rz, AtomType=>mtk%AtomType, AtomId=>mtk%AtomId, &
       ePot=>mtk%ePot(5), nlocal=>mtk%nlocal)
 
       k=size(nlist%list_3b,1)
-      if(.not. allocated(nj))allocate(nj(k), ux(k), uy(k), uz(k), rr(k), eg(k), deg(k))
+      if(.not. allocated(nj))allocate(nj(k), ux(k), uy(k), uz(k), ri(k), eg(k), deg(k), fnx(k), fny(k), fnz(k))
 
       sig=SW3%sigma
       rc=SW3%rcut
@@ -1140,7 +1141,8 @@ contains
         if(AtomType(AtomId(i)) /= SW3%atype)cycle
         xi=real(rx(i),dp); yi=real(ry(i),dp); zi=real(rz(i),dp)
 
-        !** neighbors inside the cutoff
+        !** neighbors inside the cutoff: unit vector, 1/r, exponential factor and its
+        !** derivative with respect to r
         nn=0
         do k=1,nlist%Total_3b(i)
           j=nlist%list_3b(k,i)
@@ -1154,42 +1156,60 @@ contains
           nn=nn+1
           nj(nn)=j
           ux(nn)=ddx*rinv; uy(nn)=ddy*rinv; uz(nn)=ddz*rinv
-          rr(nn)=r
+          ri(nn)=rinv
           g=exp(gs/(r-rc))
           eg(nn)=g
           deg(nn)=-g*gs/(r-rc)**2
         end do
+        if(nn < 2)cycle
 
-        !** three-body term with i as the central atom
+        !** three-body term with i as the central atom. The gradient with respect to each
+        !** neighbor is collected in fnx/fny/fnz, indexed by the position in the list of
+        !** neighbors, and goes to the global arrays after the loops. The inner loop then
+        !** reads and writes only contiguous arrays (element b of fnx/fny/fnz, a different
+        !** one in every iteration) and has four sums, so the compiler can vectorize it.
+        fnx(1:nn)=0._dp
+        fny(1:nn)=0._dp
+        fnz(1:nn)=0._dp
         do a=1,nn-1
-          ja=nj(a)
+          uxa=ux(a); uya=uy(a); uza=uz(a)
+          ria=ri(a); ega=lam_eps*eg(a); dega=lam_eps*deg(a)
+          sax=0._dp; say=0._dp; saz=0._dp
+          !$omp simd reduction(+:e3,sax,say,saz) private(cs,dc,h,hc,hra,hrb)
           do b=a+1,nn
-            jb=nj(b)
-            cs=ux(a)*ux(b)+uy(a)*uy(b)+uz(a)*uz(b)
+            cs=uxa*ux(b)+uya*uy(b)+uza*uz(b)
             dc=cs-c0
-            h=lam_eps*dc**2*eg(a)*eg(b)
+            h=dc*dc*ega*eg(b)
             e3=e3+h
-            hc=2._dp*lam_eps*dc*eg(a)*eg(b)      ! dh/dcos
-            hra=lam_eps*dc**2*deg(a)*eg(b)       ! dh/dr_a
-            hrb=lam_eps*dc**2*eg(a)*deg(b)       ! dh/dr_b
-            !** forces on a and b (minus the gradient), times 1/mass
-            fax=-(hra*ux(a)+hc*(ux(b)-cs*ux(a))/rr(a))*minv
-            fay=-(hra*uy(a)+hc*(uy(b)-cs*uy(a))/rr(a))*minv
-            faz=-(hra*uz(a)+hc*(uz(b)-cs*uz(a))/rr(a))*minv
-            fbx=-(hrb*ux(b)+hc*(ux(a)-cs*ux(b))/rr(b))*minv
-            fby=-(hrb*uy(b)+hc*(uy(a)-cs*uy(b))/rr(b))*minv
-            fbz=-(hrb*uz(b)+hc*(uz(a)-cs*uz(b))/rr(b))*minv
-            pair_ax(ja)=pair_ax(ja)+fax
-            pair_ay(ja)=pair_ay(ja)+fay
-            pair_az(ja)=pair_az(ja)+faz
-            pair_ax(jb)=pair_ax(jb)+fbx
-            pair_ay(jb)=pair_ay(jb)+fby
-            pair_az(jb)=pair_az(jb)+fbz
-            pair_ax(i)=pair_ax(i)-fax-fbx
-            pair_ay(i)=pair_ay(i)-fay-fby
-            pair_az(i)=pair_az(i)-faz-fbz
+            hc=2._dp*dc*ega*eg(b)                ! dh/dcos
+            hra=dc*dc*dega*eg(b)                 ! dh/dr_a
+            hrb=dc*dc*ega*deg(b)                 ! dh/dr_b
+            !** gradient with respect to the position of a and of b
+            sax=sax+hra*uxa+hc*(ux(b)-cs*uxa)*ria
+            say=say+hra*uya+hc*(uy(b)-cs*uya)*ria
+            saz=saz+hra*uza+hc*(uz(b)-cs*uza)*ria
+            fnx(b)=fnx(b)+hrb*ux(b)+hc*(uxa-cs*ux(b))*ri(b)
+            fny(b)=fny(b)+hrb*uy(b)+hc*(uya-cs*uy(b))*ri(b)
+            fnz(b)=fnz(b)+hrb*uz(b)+hc*(uza-cs*uz(b))*ri(b)
           end do
+          fnx(a)=fnx(a)+sax
+          fny(a)=fny(a)+say
+          fnz(a)=fnz(a)+saz
         end do
+
+        !** forces (minus the gradient) times 1/mass: on the neighbors, and their sum,
+        !** reversed, on i
+        six=0._dp; siy=0._dp; siz=0._dp
+        do a=1,nn
+          j=nj(a)
+          pair_ax(j)=pair_ax(j)-fnx(a)*minv
+          pair_ay(j)=pair_ay(j)-fny(a)*minv
+          pair_az(j)=pair_az(j)-fnz(a)*minv
+          six=six+fnx(a); siy=siy+fny(a); siz=siz+fnz(a)
+        end do
+        pair_ax(i)=pair_ax(i)+six*minv
+        pair_ay(i)=pair_ay(i)+siy*minv
+        pair_az(i)=pair_az(i)+siz*minv
       end do
       ePot=ePot+e3
     end associate

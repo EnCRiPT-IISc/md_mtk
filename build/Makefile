@@ -49,7 +49,7 @@ ifeq (${UNAME}-${COMPILER},Darwin-gnu)
   JSON_INC ?= ${HOME}/.local/include
   JSON_LIB ?= ${HOME}/.local/lib
   FFTW_DIR ?= /opt/homebrew
-  OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize
+  OPT_FLAG  = -O3 -march=native -funroll-loops -ftree-vectorize -fopenmp-simd
   F90_FLAG  = -ffree-line-length-none -cpp ${OPT_FLAG} ${EXTRA_F_FLAG}
   C_FLAG    = -O3 -march=native -funroll-loops ${EXTRA_C_FLAG}
   MATH_LIB  = -lm
@@ -66,7 +66,7 @@ else ifeq (${UNAME}-${COMPILER},Linux-intel)
   JSON_LIB ?= ${HOME}/.local/lib
   FFTW_DIR ?= /usr/local
   # for debugging: make OPT_FLAG="-O0 -check bounds"
-  OPT_FLAG  = -O3 -xHOST -ffast-math -no-prec-div -fp-model=fast -align array64byte -mprefer-vector-width=512 -flto -ftz
+  OPT_FLAG  = -O3 -xHOST -ffast-math -no-prec-div -fp-model=fast -align array64byte -mprefer-vector-width=512 -flto -ftz -qopenmp-simd
   F90_FLAG  = -fpp ${OPT_FLAG} ${EXTRA_F_FLAG}
   C_FLAG    = -O3 -xHost -ffast-math -fp-model=fast -mprefer-vector-width=512 -flto -ftz -qopt-prefetch=4 -fimf-use-svml=true ${EXTRA_C_FLAG}
   MATH_LIB  =
