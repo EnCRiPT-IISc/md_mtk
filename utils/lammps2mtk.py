@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Convert a LAMMPS simulation set-up into the three MD-MTK input files.
 
-usage: lammps2mtk.py <LAMMPS input file>
+usage: lammps2mtk.py <LAMMPS input file> [--input FILE.json] [--config FILE.json]
+                                         [--forcefield FILE.json]
 
 The LAMMPS input file (the script given to LAMMPS, e.g. in.lmp) must contain a read_data
 command; the data file it names is looked up relative to the input file. Three files are
-written in the folder the script is run in, replacing files of the same name:
+written, replacing files of the same name:
     input.json   forcefield.json   config.json
+in the folder the script is run in. Each name can be changed with the option of that
+file (short forms -i, -c, -f); it must end in .json and may include a folder, which
+must exist. The three names must differ. The input file refers to the other two by
+their path relative to its own folder, because MD-MTK reads them from the folder it
+is run in. Note that the program bin/simulate always reads a file named input.json;
+an input file of another name is for a driver that passes the name to init. The
+energy log of a run is named after the configuration file (sim.<name>.log).
+Below, the three files are called by their default names.
 
 Conditions: units real or metal (energies in metal units are converted to kcal/mol),
 boundary p p p, a cubic orthogonal box.
@@ -288,6 +297,8 @@ def type_range(word, ntypes, what):
 class Converter:
     def __init__(self, input_file):
         self.input_file = input_file
+        self.forcefield_name = "forcefield.json"   # as written in the MD-MTK input file
+        self.config_name = "config.json"
         self.notes = []
         self.variables = {}
         self.units = "lj"
@@ -774,7 +785,7 @@ class Converter:
             self.note("WARNING: pair_style has several cutoffs; MD-MTK has one cutoff and one MDF "
                       "distance, the largest of each was used")
         metal = self.units == "metal"
-        out = [("Forcefield file", '"forcefield.json"'), ("Config file", '"config.json"'),
+        out = [("Forcefield file", f'"{self.forcefield_name}"'), ("Config file", f'"{self.config_name}"'),
                ("Cutoff distance", fmt(cutoffs[-1]))]
         if inner:
             out.append(("MDF distance", fmt(inner[-1])))
@@ -1069,14 +1080,43 @@ def write_input(path, settings):
         f.write("{\n" + ",\n".join(lines) + "\n}\n")
 
 
+def json_name(value):
+    """Type of the file-name options: the name must end in .json."""
+    if not value.endswith(".json") or os.path.basename(value) == ".json":
+        raise argparse.ArgumentTypeError(f"'{value}': the file name must end in .json")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Convert a LAMMPS set-up into the MD-MTK files input.json, forcefield.json "
-                    "and config.json, written in the current folder.")
-    parser.add_argument("input", help="LAMMPS input file; its read_data command names the data file")
+        description="Convert a LAMMPS set-up into the three MD-MTK files: input, configuration "
+                    "and force field. Without options they are input.json, config.json and "
+                    "forcefield.json in the current folder.")
+    parser.add_argument("lammps_input", metavar="LAMMPS_INPUT",
+                        help="LAMMPS input file; its read_data command names the data file")
+    parser.add_argument("-i", "--input", type=json_name, default="input.json", metavar="FILE.json",
+                        help="MD-MTK input file to write (default: input.json)")
+    parser.add_argument("-c", "--config", type=json_name, default="config.json", metavar="FILE.json",
+                        help="configuration file to write (default: config.json)")
+    parser.add_argument("-f", "--forcefield", type=json_name, default="forcefield.json", metavar="FILE.json",
+                        help="force-field file to write (default: forcefield.json)")
     args = parser.parse_args()
 
-    conv = Converter(args.input)
+    outputs = {"input": args.input, "config": args.config, "forcefield": args.forcefield}
+    if len({os.path.abspath(path) for path in outputs.values()}) < 3:
+        stop("the input, configuration and force-field files must be three different files")
+    for path in outputs.values():
+        folder = os.path.dirname(path) or "."
+        if not os.path.isdir(folder):
+            stop(f"{path}: the folder {folder} does not exist")
+        if os.path.abspath(path) == os.path.abspath(args.lammps_input):
+            stop(f"{path} is the LAMMPS input file")
+
+    conv = Converter(args.lammps_input)
+    # the input file names the other two relative to its own folder
+    input_folder = os.path.dirname(os.path.abspath(args.input))
+    conv.forcefield_name = os.path.relpath(os.path.abspath(args.forcefield), input_folder)
+    conv.config_name = os.path.relpath(os.path.abspath(args.config), input_folder)
     conv.run()
     types = conv.atom_types()
     pairs = conv.pair_potentials(types)
@@ -1086,17 +1126,17 @@ def main():
                                 ("dihedral", "Dihedrals"), ("improper", "Impropers"))}
     settings = conv.input_settings()
 
-    counts, renumbered = write_config("config.json", conv, waters)
-    write_forcefield("forcefield.json", types, pairs, conv.threebody, bonded, templates)
-    write_input("input.json", settings)
+    counts, renumbered = write_config(args.config, conv, waters)
+    write_forcefield(args.forcefield, types, pairs, conv.threebody, bonded, templates)
+    write_input(args.input, settings)
 
     # ── report ────────────────────────────────────────────────────────────────────────
-    print(f"read     {args.input}, {conv.data_file}")
-    print(f"written  input.json, forcefield.json, config.json in {os.getcwd()}")
+    print(f"read     {args.lammps_input}, {conv.data_file}")
+    print(f"written  {args.input}, {args.forcefield}, {args.config}")
     print(f"  units {conv.units}, atom style {conv.atom_style}, box length {conv.box:.6f}, {len(conv.atoms)} atoms"
           + "".join(f", {n} {key.lower()}" for key, n in counts.items()))
     print("  atom types: " + ", ".join(f"{n} (mass {fmt(m)}, charge {fmt(q)})" for n, m, q in types))
-    print("  input.json: " + ", ".join(f"{key} {value}" for key, value in settings[2:]))
+    print(f"  {args.input}: " + ", ".join(f"{key} {value}" for key, value in settings[2:]))
     if renumbered:
         conv.note("NOTE: the atom IDs were not 1..N and have been renumbered in increasing order")
     for note in conv.notes:

@@ -15,7 +15,7 @@ Test system: CaCO3 in SPC/Fw water (6050 atoms, 39.8 Å cubic box, Kf=40), NVE e
 | `tests/` | `test_settle.f90` |
 | `examples/` | `CaCO3/`, `SPC_Fw/`, `SPC_E/`, `mW/`, `mW_methane/`, `Si_tersoff/`: input files and the matching LAMMPS inputs |
 | `driver/` | Example drivers that use the library. `q6_driver.f90`: MD in blocks, `sys%neighbors` after each block, mean Steinhardt q6 to `q6.dat`; its `compute_q6` is a placeholder that returns zeros. Not built by the `Makefile`; the build command is in the file's header |
-| `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake`, `pair_style sw` as `sw2` and `sw3`, and `pair_style tersoff` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; details in the script's header) |
+| `utils/` | `lammps2mtk.py`: LAMMPS input file (with its `read_data` file) → `input.json`, `forcefield.json` and `config.json` in the current folder, including rigid water from `fix shake`, `pair_style sw` as `sw2` and `sw3`, and `pair_style tersoff` (`cd examples/X && ../../utils/lammps2mtk.py lammps/in.lmp`; asks for the atom-type names; the optional `--input`/`-i`, `--config`/`-c` and `--forcefield`/`-f` give the three files other names, which must end in `.json`, and the input file then names the other two by their path relative to its own folder; details in the script's header) |
 | `docs/` | Notes and plans from earlier work |
 
 `bin/`, `lib/` and `include/` are created by the build and are not tracked. File names in the rest of this document are given without the folder: sources are in `src/`, notes in `docs/`.

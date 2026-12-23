@@ -132,6 +132,18 @@ utils/lammps2mtk.py lammps/in.lmp
 It asks for a name for each atom type. The supported styles and the conditions on the
 LAMMPS files are listed at the top of the script.
 
+The three files can be given other names, each with its own option; a name must end in
+`.json`:
+
+```bash
+utils/lammps2mtk.py lammps/in.lmp --input run1.json --config si.json --forcefield si_ff.json
+```
+
+The options are independent and have the short forms `-i`, `-c` and `-f`. The input file
+refers to the other two by the names given. `bin/simulate` always reads `input.json`, so
+another name for the input file is for a driver that passes it to `init`; the energy log
+is named after the configuration file (`sim.si.log` here).
+
 Pair styles it converts: `lj/cut`, `lj/cut/coul/long`, `lj/mdf`, `buck`, `buck/coul/long`,
 `buck/mdf` (also inside `hybrid` and `hybrid/overlay`), `sw` and `tersoff`. For the last
 two it reads the potential file named in `pair_coeff`. With `sw`, every pair becomes the
